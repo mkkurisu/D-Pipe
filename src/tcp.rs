@@ -166,9 +166,9 @@ async fn handle_tcp_stream(
     shutdown: CancellationToken,
 ) -> Result<()> {
     if handshake {
-        let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
+        let mut buf = [0u8; d_pipe::HANDSHAKE.len()];
         recv.read_exact(&mut buf).await.anyerr()?;
-        ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+        ensure_any!(buf == d_pipe::HANDSHAKE, "invalid handshake");
     }
     let tcp_stream = TcpStream::connect(addrs.as_slice())
         .await
@@ -237,7 +237,7 @@ async fn handle_local_tcp_accept(
 
     if handshake {
         endpoint_send
-            .write_all(&dumbpipe::HANDSHAKE)
+            .write_all(&d_pipe::HANDSHAKE)
             .await
             .anyerr()?;
     }

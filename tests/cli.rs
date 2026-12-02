@@ -7,12 +7,12 @@ use std::{
     time::Duration,
 };
 
-use dumbpipe::EndpointTicket;
+use d_pipe::EndpointTicket;
 use rand::RngExt;
 
 // binary path
-fn dumbpipe_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_dumbpipe")
+fn d_pipe_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_d-pipe")
 }
 
 /// Read `n` lines from `reader`, returning the bytes read including the newlines.
@@ -58,7 +58,7 @@ fn connect_listen_happy() {
     // the bytes provided by the listen command
     let listen_to_connect = b"hello from listen";
     let connect_to_listen = b"hello from connect";
-    let mut listen = duct::cmd(dumbpipe_bin(), ["listen"])
+    let mut listen = duct::cmd(d_pipe_bin(), ["listen"])
         .env_remove("RUST_LOG") // disable tracing
         .stdin_bytes(listen_to_connect)
         .stderr_to_stdout() //
@@ -70,7 +70,7 @@ fn connect_listen_happy() {
     let ticket = header.split_ascii_whitespace().last().unwrap();
     let ticket = EndpointTicket::from_str(ticket).unwrap();
 
-    let connect = duct::cmd(dumbpipe_bin(), ["connect", &ticket.to_string()])
+    let connect = duct::cmd(d_pipe_bin(), ["connect", &ticket.to_string()])
         .env_remove("RUST_LOG") // disable tracing
         .stdin_bytes(connect_to_listen)
         .stderr_null()
@@ -97,7 +97,7 @@ fn connect_listen_custom_alpn_happy() {
     let listen_to_connect = b"hello from listen";
     let connect_to_listen = b"hello from connect";
     let mut listen = duct::cmd(
-        dumbpipe_bin(),
+        d_pipe_bin(),
         ["listen", "--custom-alpn", "utf8:mysuperalpn/0.1.0"],
     )
     .env_remove("RUST_LOG") // disable tracing
@@ -112,7 +112,7 @@ fn connect_listen_custom_alpn_happy() {
     let ticket = EndpointTicket::from_str(ticket).unwrap();
 
     let connect = duct::cmd(
-        dumbpipe_bin(),
+        d_pipe_bin(),
         [
             "connect",
             &ticket.to_string(),
@@ -143,7 +143,7 @@ fn connect_listen_ctrlc_connect() {
         unistd::Pid,
     };
     // the bytes provided by the listen command
-    let mut listen = duct::cmd(dumbpipe_bin(), ["listen"])
+    let mut listen = duct::cmd(d_pipe_bin(), ["listen"])
         .env_remove("RUST_LOG") // disable tracing
         .stdin_bytes(b"hello from listen\n")
         .stderr_to_stdout() //
@@ -155,7 +155,7 @@ fn connect_listen_ctrlc_connect() {
     let ticket = header.split_ascii_whitespace().last().unwrap();
     let ticket = EndpointTicket::from_str(ticket).unwrap();
 
-    let mut connect = duct::cmd(dumbpipe_bin(), ["connect", &ticket.to_string()])
+    let mut connect = duct::cmd(d_pipe_bin(), ["connect", &ticket.to_string()])
         .env_remove("RUST_LOG") // disable tracing
         .stderr_null()
         .stdout_capture()
@@ -184,7 +184,7 @@ fn connect_listen_ctrlc_listen() {
         unistd::Pid,
     };
     // the bytes provided by the listen command
-    let mut listen = duct::cmd(dumbpipe_bin(), ["listen"])
+    let mut listen = duct::cmd(d_pipe_bin(), ["listen"])
         .env_remove("RUST_LOG") // disable tracing
         .stderr_to_stdout()
         .reader()
@@ -195,7 +195,7 @@ fn connect_listen_ctrlc_listen() {
     let ticket = header.split_ascii_whitespace().last().unwrap();
     let ticket = EndpointTicket::from_str(ticket).unwrap();
 
-    let mut connect = duct::cmd(dumbpipe_bin(), ["connect", &ticket.to_string()])
+    let mut connect = duct::cmd(d_pipe_bin(), ["connect", &ticket.to_string()])
         .env_remove("RUST_LOG") // disable tracing
         .stderr_null()
         .stdout_capture()
@@ -234,8 +234,8 @@ fn listen_tcp_happy() {
     });
     // wait for the tcp listener to start
     b2.wait();
-    // start a dumbpipe listen-tcp process
-    let mut listen_tcp = duct::cmd(dumbpipe_bin(), ["listen-tcp", "--host", &host_port])
+    // start a d-pipe listen-tcp process
+    let mut listen_tcp = duct::cmd(d_pipe_bin(), ["listen-tcp", "--host", &host_port])
         .env_remove("RUST_LOG") // disable tracing
         .stderr_to_stdout() //
         .reader()
@@ -245,7 +245,7 @@ fn listen_tcp_happy() {
     let ticket = header.split_ascii_whitespace().last().unwrap();
     let ticket = EndpointTicket::from_str(ticket).unwrap();
     // poke the listen-tcp process with a connect command
-    let connect = duct::cmd(dumbpipe_bin(), ["connect", &ticket.to_string()])
+    let connect = duct::cmd(d_pipe_bin(), ["connect", &ticket.to_string()])
         .env_remove("RUST_LOG") // disable tracing
         .stderr_null()
         .stdout_capture()
@@ -260,8 +260,8 @@ fn listen_tcp_happy() {
 fn connect_tcp_happy() {
     let port = random_port();
     let host_port = format!("localhost:{port}");
-    // start a dumbpipe listen process just so the connect-tcp command has something to connect to
-    let mut listen = duct::cmd(dumbpipe_bin(), ["listen"])
+    // start a d-pipe listen process just so the connect-tcp command has something to connect to
+    let mut listen = duct::cmd(d_pipe_bin(), ["listen"])
         .env_remove("RUST_LOG") // disable tracing
         .stdin_bytes(b"hello from listen\n")
         .stderr_to_stdout() //
@@ -273,9 +273,9 @@ fn connect_tcp_happy() {
     let ticket = EndpointTicket::from_str(ticket).unwrap();
     let ticket = ticket.to_string();
 
-    // start a dumbpipe connect-tcp process
+    // start a d-pipe connect-tcp process
     let _connect_tcp = duct::cmd(
-        dumbpipe_bin(),
+        d_pipe_bin(),
         ["connect-tcp", "--addr", &host_port, &ticket],
     )
     .env_remove("RUST_LOG") // disable tracing
@@ -418,7 +418,7 @@ mod unix_socket_tests {
         }
 
         // Launch listen-unix targeting the backend.
-        let mut listen_proc = std::process::Command::new(dumbpipe_bin())
+        let mut listen_proc = std::process::Command::new(d_pipe_bin())
             .args([
                 "listen-unix",
                 "--socket-path",
@@ -452,7 +452,7 @@ mod unix_socket_tests {
         });
 
         // Launch connect-unix, exposing the client socket.
-        let mut connect_proc = std::process::Command::new(dumbpipe_bin())
+        let mut connect_proc = std::process::Command::new(d_pipe_bin())
             .args([
                 "connect-unix",
                 "--socket-path",
@@ -503,7 +503,7 @@ fn logs_go_to_stderr() {
 
     // stdout goes to a file rather than a pipe, if any std output exists.
     let mut stdout_file = tempfile::tempfile().unwrap();
-    let mut listen = Command::new(dumbpipe_bin())
+    let mut listen = Command::new(d_pipe_bin())
         .arg("listen")
         // set log level to trace so we ensure we get log output
         .env("RUST_LOG", "trace")
@@ -523,7 +523,7 @@ fn logs_go_to_stderr() {
             panic!("listen exited before printing a ticket:\n{stderr_text}");
         }
         stderr_text.push_str(&line);
-        if line.starts_with("dumbpipe connect") {
+        if line.starts_with("d-pipe connect") {
             break;
         }
     }
@@ -551,7 +551,7 @@ fn logs_go_to_stderr() {
 
 #[test]
 fn generate_ticket_json() {
-    let output = std::process::Command::new(dumbpipe_bin())
+    let output = std::process::Command::new(d_pipe_bin())
         .args(["generate-ticket", "--json"])
         .env_remove("RUST_LOG")
         .output()
@@ -570,7 +570,7 @@ fn generate_ticket_json() {
 
 #[test]
 fn listen_dual_requires_protocol() {
-    let output = std::process::Command::new(dumbpipe_bin())
+    let output = std::process::Command::new(d_pipe_bin())
         .args(["listen-dual", "--json"])
         .env_remove("RUST_LOG")
         .output()
@@ -585,7 +585,7 @@ fn listen_dual_requires_protocol() {
 
 #[test]
 fn connect_dual_requires_protocol() {
-    let ticket_out = std::process::Command::new(dumbpipe_bin())
+    let ticket_out = std::process::Command::new(d_pipe_bin())
         .arg("generate-ticket")
         .env_remove("RUST_LOG")
         .output()
@@ -596,7 +596,7 @@ fn connect_dual_requires_protocol() {
         .trim()
         .to_owned();
 
-    let output = std::process::Command::new(dumbpipe_bin())
+    let output = std::process::Command::new(d_pipe_bin())
         .args(["connect-dual", &ticket])
         .env_remove("RUST_LOG")
         .output()

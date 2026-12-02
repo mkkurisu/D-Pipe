@@ -32,13 +32,13 @@ async fn handle_dual_accept(
     let alpn = connection.alpn().to_vec();
 
     if let Some(addrs) = tcp_addrs {
-        if alpn == dumbpipe::ALPN_TCP || alpn == dumbpipe::ALPN || !handshake {
+        if alpn == d_pipe::ALPN_TCP || alpn == d_pipe::ALPN || !handshake {
             return tcp::handle_tcp_connection(connection, addrs, handshake, tracker, shutdown)
                 .await;
         }
     }
     if let Some(target) = udp_target {
-        if alpn == dumbpipe::ALPN_UDP || !handshake {
+        if alpn == d_pipe::ALPN_UDP || !handshake {
             return udp::handle_udp_connection(
                 connection,
                 target,
@@ -90,11 +90,11 @@ pub async fn listen_dual(args: ListenDualArgs, emitter: JsonEmitter) -> Result<(
         alpns.push(args.common.alpn()?);
     } else {
         if tcp_addrs.is_some() {
-            alpns.push(dumbpipe::ALPN_TCP.to_vec());
-            alpns.push(dumbpipe::ALPN.to_vec());
+            alpns.push(d_pipe::ALPN_TCP.to_vec());
+            alpns.push(d_pipe::ALPN.to_vec());
         }
         if udp_target.is_some() {
-            alpns.push(dumbpipe::ALPN_UDP.to_vec());
+            alpns.push(d_pipe::ALPN_UDP.to_vec());
         }
     }
 
@@ -131,9 +131,9 @@ pub async fn listen_dual(args: ListenDualArgs, emitter: JsonEmitter) -> Result<(
             .as_deref()
             .map_or_else(String::new, |u| format!(" --udp {u}"));
         eprintln!("To connect, use e.g.:");
-        eprintln!("dumbpipe connect-dual {ticket}{tcp_hint}{udp_hint}");
+        eprintln!("d-pipe connect-dual {ticket}{tcp_hint}{udp_hint}");
         if args.common.verbose > 0 {
-            eprintln!("or:\ndumbpipe connect-dual {short}{tcp_hint}{udp_hint}");
+            eprintln!("or:\nd-pipe connect-dual {short}{tcp_hint}{udp_hint}");
         }
     }
 
@@ -246,7 +246,7 @@ pub async fn connect_dual(args: ConnectDualArgs, emitter: JsonEmitter) -> Result
     let mut tcp_task: Option<JoinHandle<Result<()>>> = tcp_addrs.map(|addrs| {
         let alpn = custom_alpn
             .clone()
-            .unwrap_or_else(|| dumbpipe::ALPN_TCP.to_vec());
+            .unwrap_or_else(|| d_pipe::ALPN_TCP.to_vec());
         tokio::spawn(tcp::run_tcp_connector(
             endpoint.clone(),
             remote_addr.clone(),
@@ -262,7 +262,7 @@ pub async fn connect_dual(args: ConnectDualArgs, emitter: JsonEmitter) -> Result
     let mut udp_task: Option<JoinHandle<Result<()>>> = udp_bind.map(|bind_addr| {
         let alpn = custom_alpn
             .clone()
-            .unwrap_or_else(|| dumbpipe::ALPN_UDP.to_vec());
+            .unwrap_or_else(|| d_pipe::ALPN_UDP.to_vec());
         tokio::spawn(udp::run_udp_connector(
             endpoint.clone(),
             remote_addr.clone(),

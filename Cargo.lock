@@ -515,6 +515,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "d-pipe"
+version = "0.40.2"
+dependencies = [
+ "bytes",
+ "clap",
+ "data-encoding",
+ "duct",
+ "hex",
+ "iroh",
+ "iroh-tickets",
+ "n0-error",
+ "nix",
+ "noq",
+ "rand",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -640,28 +662,6 @@ dependencies = [
  "os_pipe",
  "shared_child",
  "shared_thread",
-]
-
-[[package]]
-name = "dumbpipe"
-version = "0.40.2"
-dependencies = [
- "bytes",
- "clap",
- "data-encoding",
- "duct",
- "hex",
- "iroh",
- "iroh-tickets",
- "n0-error",
- "nix",
- "noq",
- "rand",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

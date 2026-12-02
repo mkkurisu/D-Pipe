@@ -1,5 +1,5 @@
 [package]
-name = "dumbpipe"
+name = "d-pipe"
 version = "0.40.2"
 edition = "2021"
 authors = ["Rüdiger Klaehn <rklaehn@protonmail.com>", "n0 team"]

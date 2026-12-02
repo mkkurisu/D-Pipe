@@ -37,13 +37,13 @@ A low-latency, single-ticket P2P TCP + UDP tunnel built for **SekaiLab_MC**, ena
 **Host (where Minecraft + Geyser are running):**
 
 ```bash
-dumbpipe listen-dual --tcp 127.0.0.1:25565 --udp 127.0.0.1:19132 --json
+d-pipe listen-dual --tcp 127.0.0.1:25565 --udp 127.0.0.1:19132 --json
 ```
 
 **Player / Client:**
 
 ```bash
-dumbpipe connect-dual <ticket> --tcp 127.0.0.1:25565 --udp 127.0.0.1:19132 --json
+d-pipe connect-dual <ticket> --tcp 127.0.0.1:25565 --udp 127.0.0.1:19132 --json
 ```
 
 Players can then connect in Minecraft Java to `127.0.0.1:25565` and/or Minecraft Bedrock to `127.0.0.1:19132` using the same ticket.
@@ -53,13 +53,13 @@ Players can then connect in Minecraft Java to `127.0.0.1:25565` and/or Minecraft
 **Host:**
 
 ```bash
-dumbpipe listen-udp --host 127.0.0.1:19132
+d-pipe listen-udp --host 127.0.0.1:19132
 ```
 
 **Client:**
 
 ```bash
-dumbpipe connect-udp --addr 127.0.0.1:19132 <ticket>
+d-pipe connect-udp --addr 127.0.0.1:19132 <ticket>
 ```
 
 You can also use `listen-dual --udp 127.0.0.1:19132` and `connect-dual <ticket> --udp 127.0.0.1:19132` for Bedrock-only, or `--tcp` alone for Java-only.
@@ -67,7 +67,7 @@ You can also use `listen-dual --udp 127.0.0.1:19132` and `connect-dual <ticket> 
 Optional UDP idle cleanup timeout (default `60` seconds):
 
 ```bash
-dumbpipe listen-udp --host 127.0.0.1:19132 --udp-idle-timeout 90
+d-pipe listen-udp --host 127.0.0.1:19132 --udp-idle-timeout 90
 ```
 
 ---
@@ -117,13 +117,13 @@ All original `dumbpipe` subcommands (`generate-ticket`, `listen`, `connect`, `li
 Sender side (Linux):
 
 ```bash
-ffmpeg -f v4l2 -i /dev/video0 -r 30 -preset ultrafast -vcodec libx264 -tune zerolatency -f mpegts - | dumbpipe listen
+ffmpeg -f v4l2 -i /dev/video0 -r 30 -preset ultrafast -vcodec libx264 -tune zerolatency -f mpegts - | d-pipe listen
 ```
 
 Receiver side:
 
 ```bash
-dumbpipe connect <ticket> | ffplay -f mpegts -fflags nobuffer -framedrop -
+d-pipe connect <ticket> | ffplay -f mpegts -fflags nobuffer -framedrop -
 ```
 
 ### Forward a TCP web server
@@ -131,13 +131,13 @@ dumbpipe connect <ticket> | ffplay -f mpegts -fflags nobuffer -framedrop -
 Host:
 
 ```bash
-dumbpipe listen-tcp --host localhost:3000
+d-pipe listen-tcp --host localhost:3000
 ```
 
 Client:
 
 ```bash
-dumbpipe connect-tcp --addr 0.0.0.0:3001 <ticket>
+d-pipe connect-tcp --addr 0.0.0.0:3001 <ticket>
 ```
 
 ### Forward a Unix Socket Application (Linux/macOS)
@@ -145,17 +145,17 @@ dumbpipe connect-tcp --addr 0.0.0.0:3001 <ticket>
 Host:
 
 ```bash
-dumbpipe listen-unix --socket-path /var/run/my-app.sock
+d-pipe listen-unix --socket-path /var/run/my-app.sock
 ```
 
 Client:
 
 ```bash
-dumbpipe connect-unix --socket-path /tmp/client.sock <ticket>
+d-pipe connect-unix --socket-path /tmp/client.sock <ticket>
 ```
 
 ### Custom ALPNs
 
 ```bash
-echo request1.bin | dumbpipe connect <ticket> --custom-alpn utf8:/iroh-bytes/2 > response1.bin
+echo request1.bin | d-pipe connect <ticket> --custom-alpn utf8:/iroh-bytes/2 > response1.bin
 ```

@@ -15,7 +15,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use dumbpipe::EndpointTicket;
+use d_pipe::EndpointTicket;
 use iroh::{
     endpoint::{presets, Accepting, QuicTransportConfig, VarInt},
     Endpoint, EndpointAddr, SecretKey,
@@ -45,7 +45,7 @@ const STDIO_CONNECT_ATTEMPTS: u32 = 5;
 /// One side listens, the other side connects. Both sides are identified by a
 /// 32 byte endpoint id.
 ///
-/// Connecting to a endpoint id is independent of its IP address. Dumbpipe will try
+/// Connecting to a endpoint id is independent of its IP address. D-Pipe will try
 /// to establish a direct connection even through NATs and firewalls. If that
 /// fails, it will fall back to using a relay server.
 ///
@@ -70,7 +70,7 @@ pub enum Commands {
     /// Generate a short endpoint ticket. This ticket can be used to later connect to a
     /// listener that is using the same secret key again.
     ///
-    /// This command only really makes sense when you are providing dumbpipe with a
+    /// This command only really makes sense when you are providing d-pipe with a
     /// secret key.
     GenerateTicket,
 
@@ -160,7 +160,7 @@ pub struct CommonArgs {
 
     /// A custom ALPN to use for the endpoint.
     ///
-    /// This is an expert feature that allows dumbpipe to be used to interact
+    /// This is an expert feature that allows d-pipe to be used to interact
     /// with existing iroh protocols.
     ///
     /// When using this option, the connect side must also specify the same ALPN.
@@ -181,7 +181,7 @@ impl CommonArgs {
     pub(crate) fn alpn(&self) -> Result<Vec<u8>> {
         Ok(match &self.custom_alpn {
             Some(alpn) => parse_alpn(alpn)?,
-            None => dumbpipe::ALPN.to_vec(),
+            None => d_pipe::ALPN.to_vec(),
         })
     }
 
@@ -429,9 +429,9 @@ async fn listen_stdio(args: ListenArgs, emitter: JsonEmitter) -> Result<()> {
         // print the ticket on stderr so it doesn't interfere with the data itself
         //
         // note that the tests rely on the ticket being the last thing printed
-        eprintln!("Listening. To connect, use:\ndumbpipe connect {ticket}");
+        eprintln!("Listening. To connect, use:\nd-pipe connect {ticket}");
         if args.common.verbose > 0 {
-            eprintln!("or:\ndumbpipe connect {short}");
+            eprintln!("or:\nd-pipe connect {short}");
         }
     }
 
@@ -469,9 +469,9 @@ async fn listen_stdio(args: ListenArgs, emitter: JsonEmitter) -> Result<()> {
         tracing::info!("accepted bidi stream from {}", remote_endpoint_id);
         if !args.common.is_custom_alpn() {
             // read the handshake and verify it
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
+            let mut buf = [0u8; d_pipe::HANDSHAKE.len()];
             r.read_exact(&mut buf).await.anyerr()?;
-            ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+            ensure_any!(buf == d_pipe::HANDSHAKE, "invalid handshake");
         }
         let _guard = tracker.register(connection.clone());
         if args.recv_only {
@@ -562,7 +562,7 @@ async fn connect_stdio(args: ConnectArgs, emitter: JsonEmitter) -> Result<()> {
     if !args.common.is_custom_alpn() {
         // the connecting side must write first. we don't know if there will be something
         // on stdin, so just write a handshake.
-        s.write_all(&dumbpipe::HANDSHAKE).await.anyerr()?;
+        s.write_all(&d_pipe::HANDSHAKE).await.anyerr()?;
     }
     if args.recv_only {
         tracing::info!(
@@ -669,9 +669,9 @@ async fn listen_tcp(args: ListenTcpArgs, emitter: JsonEmitter) -> Result<()> {
         // note that the tests rely on the ticket being the last thing printed
         eprintln!("Forwarding incoming requests to '{}'.", args.host);
         eprintln!("To connect, use e.g.:");
-        eprintln!("dumbpipe connect-tcp {ticket}");
+        eprintln!("d-pipe connect-tcp {ticket}");
         if args.common.verbose > 0 {
-            eprintln!("or:\ndumbpipe connect-tcp {short}");
+            eprintln!("or:\nd-pipe connect-tcp {short}");
         }
     }
 
@@ -745,7 +745,7 @@ async fn listen_udp(args: ListenUdpArgs, emitter: JsonEmitter) -> Result<()> {
     let alpn = if args.common.is_custom_alpn() {
         args.common.alpn()?
     } else {
-        dumbpipe::ALPN_UDP.to_vec()
+        d_pipe::ALPN_UDP.to_vec()
     };
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![alpn]).await?;
@@ -767,9 +767,9 @@ async fn listen_udp(args: ListenUdpArgs, emitter: JsonEmitter) -> Result<()> {
     } else {
         eprintln!("Forwarding incoming UDP datagrams to '{}'.", args.host);
         eprintln!("To connect, use e.g.:");
-        eprintln!("dumbpipe connect-udp --addr 127.0.0.1:19132 {ticket}");
+        eprintln!("d-pipe connect-udp --addr 127.0.0.1:19132 {ticket}");
         if args.common.verbose > 0 {
-            eprintln!("or:\ndumbpipe connect-udp --addr 127.0.0.1:19132 {short}");
+            eprintln!("or:\nd-pipe connect-udp --addr 127.0.0.1:19132 {short}");
         }
     }
 
@@ -834,7 +834,7 @@ async fn connect_udp(args: ConnectUdpArgs, emitter: JsonEmitter) -> Result<()> {
     let alpn = if args.common.is_custom_alpn() {
         args.common.alpn()?
     } else {
-        dumbpipe::ALPN_UDP.to_vec()
+        d_pipe::ALPN_UDP.to_vec()
     };
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![])
@@ -900,11 +900,11 @@ async fn listen_unix(args: ListenUnixArgs, emitter: JsonEmitter) -> Result<()> {
             socket_path.display()
         );
         eprintln!("To connect, use e.g.:");
-        eprintln!("dumbpipe connect-unix --socket-path /path/to/client.sock {ticket}");
-        eprintln!("dumbpipe connect-tcp --addr 127.0.0.1:8080 {ticket}");
+        eprintln!("d-pipe connect-unix --socket-path /path/to/client.sock {ticket}");
+        eprintln!("d-pipe connect-tcp --addr 127.0.0.1:8080 {ticket}");
         if args.common.verbose > 0 {
-            eprintln!("or:\ndumbpipe connect-unix --socket-path /path/to/client.sock {short}");
-            eprintln!("dumbpipe connect-tcp --addr 127.0.0.1:8080 {short}");
+            eprintln!("or:\nd-pipe connect-unix --socket-path /path/to/client.sock {short}");
+            eprintln!("d-pipe connect-tcp --addr 127.0.0.1:8080 {short}");
         }
     }
 
@@ -944,9 +944,9 @@ async fn listen_unix(args: ListenUnixArgs, emitter: JsonEmitter) -> Result<()> {
         if handshake {
             // read the handshake and verify it
             tracing::trace!("reading handshake");
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
+            let mut buf = [0u8; d_pipe::HANDSHAKE.len()];
             r.read_exact(&mut buf).await.anyerr()?;
-            ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+            ensure_any!(buf == d_pipe::HANDSHAKE, "invalid handshake");
             tracing::trace!("handshake verified");
         }
         tracing::trace!("connecting to backend socket {:?}", socket_path);
@@ -1151,7 +1151,7 @@ async fn connect_unix(args: ConnectUnixArgs, emitter: JsonEmitter) -> Result<()>
         if handshake {
             tracing::trace!("sending handshake");
             endpoint_send
-                .write_all(&dumbpipe::HANDSHAKE)
+                .write_all(&d_pipe::HANDSHAKE)
                 .await
                 .anyerr()?;
             tracing::trace!("handshake sent");
