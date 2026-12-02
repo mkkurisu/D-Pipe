@@ -8,7 +8,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use iroh::{endpoint::Connection, Endpoint, EndpointAddr, EndpointId};
 use n0_error::{bail_any, ensure_any, Result, StdResultExt};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{watch, Notify},
     time::timeout,
@@ -175,8 +175,7 @@ async fn handle_tcp_stream(
         .std_context(format!("error connecting to {addrs:?}"))?;
     configure_tcp_stream(&tcp_stream);
     let (read, write) = tcp_stream.into_split();
-    forward_bidi(read, write, recv, send, shutdown).await?;
-    Ok(())
+    forward_bidi(read, write, recv, send, shutdown).await
 }
 
 async fn acquire_connection(
@@ -244,8 +243,7 @@ async fn handle_local_tcp_accept(
     }
 
     let (tcp_recv, tcp_send) = tcp_stream.into_split();
-    forward_bidi(tcp_recv, tcp_send, endpoint_recv, endpoint_send, shutdown).await?;
-    Ok(())
+    forward_bidi(tcp_recv, tcp_send, endpoint_recv, endpoint_send, shutdown).await
 }
 
 /// Listens on `local_addrs` and forwards accepted TCP streams over a persistent,

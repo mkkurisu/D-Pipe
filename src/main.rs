@@ -25,7 +25,7 @@ use tokio::{io::AsyncWriteExt, select, time::timeout};
 use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use {
-    std::{io, path::PathBuf, sync::Arc},
+    std::{io, path::PathBuf},
     tokio::net::{UnixListener, UnixStream},
 };
 
@@ -1054,7 +1054,6 @@ async fn connect_unix(args: ConnectUnixArgs, emitter: JsonEmitter) -> Result<()>
 
     let (conn_tx, conn_rx) =
         tokio::sync::watch::channel::<Option<iroh::endpoint::Connection>>(Some(initial_connection));
-    let conn_tx = Arc::new(conn_tx);
     let accept_conn_rx = conn_rx.clone();
 
     let unix_listener = UnixListener::bind(&socket_path)
@@ -1071,7 +1070,6 @@ async fn connect_unix(args: ConnectUnixArgs, emitter: JsonEmitter) -> Result<()>
         let alpn = alpn.clone();
         let tracker = tracker.clone();
         let shutdown = shutdown.clone();
-        let conn_tx = conn_tx.clone();
         tokio::spawn(async move {
             let mut backoff = Duration::from_millis(500);
             let mut attempt: u32 = 0;

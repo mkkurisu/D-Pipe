@@ -116,20 +116,20 @@ pub async fn listen_dual(args: ListenDualArgs, emitter: JsonEmitter) -> Result<(
         );
         emitter.emit_listening(args.tcp.as_deref(), args.udp.as_deref());
     } else {
-        if let Some(ref tcp_host) = args.tcp {
+        if let Some(tcp_host) = &args.tcp {
             eprintln!("Forwarding incoming TCP requests to '{tcp_host}'.");
         }
-        if let Some(ref udp_host) = args.udp {
+        if let Some(udp_host) = &args.udp {
             eprintln!("Forwarding incoming UDP datagrams to '{udp_host}'.");
         }
         let tcp_hint = args
             .tcp
             .as_deref()
-            .map_or(String::new(), |t| format!(" --tcp {t}"));
+            .map_or_else(String::new, |t| format!(" --tcp {t}"));
         let udp_hint = args
             .udp
             .as_deref()
-            .map_or(String::new(), |u| format!(" --udp {u}"));
+            .map_or_else(String::new, |u| format!(" --udp {u}"));
         eprintln!("To connect, use e.g.:");
         eprintln!("dumbpipe connect-dual {ticket}{tcp_hint}{udp_hint}");
         if args.common.verbose > 0 {
@@ -303,15 +303,12 @@ pub async fn connect_dual(args: ConnectDualArgs, emitter: JsonEmitter) -> Result
     }
 
     shutdown.cancel();
-    if let Some(handle) = tcp_task {
-        if let Err(err) = handle.await.anyerr().and_then(|r| r) {
-            if outcome.is_ok() {
-                outcome = Err(err);
-            }
-        }
-    }
-    if let Some(handle) = udp_task {
-        if let Err(err) = handle.await.anyerr().and_then(|r| r) {
+    for handle in [tcp_task, udp_task].into_iter().flatten() {
+        let task_res = match handle.await.anyerr() {
+            Ok(inner) => inner,
+            Err(join_err) => Err(join_err),
+        };
+        if let Err(err) = task_res {
             if outcome.is_ok() {
                 outcome = Err(err);
             }

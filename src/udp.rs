@@ -208,9 +208,7 @@ pub async fn handle_udp_connection(
     };
 
     let idle_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
-    let check_period = idle_timeout
-        .min(Duration::from_secs(5))
-        .max(Duration::from_millis(250));
+    let check_period = idle_timeout.clamp(Duration::from_millis(250), Duration::from_secs(5));
     let mut ticker = tokio::time::interval(check_period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -252,18 +250,32 @@ impl Drop for ExtraSessionGuard {
     }
 }
 
-async fn run_extra_udp_session(
+struct ExtraUdpSession {
     endpoint: Endpoint,
     remote_addr: EndpointAddr,
     alpn: Vec<u8>,
     local_udp: Arc<UdpSocket>,
     peer_src: SocketAddr,
-    mut rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<Bytes>,
     extra_sessions: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
     idle_timeout: Duration,
     tracker: PeerTracker,
     shutdown: CancellationToken,
-) {
+}
+
+async fn run_extra_udp_session(session: ExtraUdpSession) {
+    let ExtraUdpSession {
+        endpoint,
+        remote_addr,
+        alpn,
+        local_udp,
+        peer_src,
+        mut rx,
+        extra_sessions,
+        idle_timeout,
+        tracker,
+        shutdown,
+    } = session;
     let _cleanup = ExtraSessionGuard {
         map: extra_sessions,
         peer: peer_src,
@@ -533,18 +545,18 @@ pub async fn run_udp_connector(
         };
 
         if let Some(rx) = maybe_spawn {
-            tokio::spawn(run_extra_udp_session(
-                endpoint.clone(),
-                remote_addr.clone(),
-                alpn.clone(),
-                local_udp.clone(),
-                src,
+            tokio::spawn(run_extra_udp_session(ExtraUdpSession {
+                endpoint: endpoint.clone(),
+                remote_addr: remote_addr.clone(),
+                alpn: alpn.clone(),
+                local_udp: local_udp.clone(),
+                peer_src: src,
                 rx,
-                extra_sessions.clone(),
+                extra_sessions: extra_sessions.clone(),
                 idle_timeout,
-                tracker.clone(),
-                shutdown.clone(),
-            ));
+                tracker: tracker.clone(),
+                shutdown: shutdown.clone(),
+            }));
         }
     }
 

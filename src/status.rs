@@ -41,7 +41,7 @@ pub fn format_ticket(ticket: &str, endpoint_id: &str, short_ticket: Option<&str>
     let mut out = format!(
         "{{\"type\":\"ticket\",\"ticket\":\"{}\",\"endpoint_id\":\"{}\"",
         json_escape(ticket),
-        json_escape(endpoint_id),
+        json_escape(endpoint_id)
     );
     if let Some(short) = short_ticket {
         let _ = write!(out, ",\"short_ticket\":\"{}\"", json_escape(short));
@@ -68,12 +68,12 @@ pub fn format_status(mode: &str, peers: usize, rtt_ms: Option<u64>) -> String {
             "{{\"type\":\"status\",\"mode\":\"{}\",\"peers\":{},\"rtt_ms\":{}}}",
             json_escape(mode),
             peers,
-            rtt,
+            rtt
         ),
         None => format!(
             "{{\"type\":\"status\",\"mode\":\"{}\",\"peers\":{},\"rtt_ms\":null}}",
             json_escape(mode),
-            peers,
+            peers
         ),
     }
 }
@@ -84,15 +84,12 @@ pub fn format_reconnecting(protocol: &str, attempt: u32, backoff_ms: u64, reason
         json_escape(protocol),
         attempt,
         backoff_ms,
-        json_escape(reason),
+        json_escape(reason)
     )
 }
 
 pub fn format_error(message: &str) -> String {
-    format!(
-        "{{\"type\":\"error\",\"message\":\"{}\"}}",
-        json_escape(message),
-    )
+    format!("{{\"type\":\"error\",\"message\":\"{}\"}}", json_escape(message))
 }
 
 /// Emits newline-delimited JSON events to `stdout` when `--json` is enabled.
