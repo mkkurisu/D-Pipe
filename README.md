@@ -104,7 +104,7 @@ Requires Rust `1.91` or newer:
 cargo build --locked --release
 ```
 
-Pre-built binaries for `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-linux-android` are produced automatically via GitHub Actions (`.github/workflows/build.yml`).
+Pre-built binaries for `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `aarch64-linux-android` are produced automatically via GitHub Actions (`.github/workflows/build.yml`).
 
 ---
 

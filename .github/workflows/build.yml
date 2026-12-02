@@ -34,6 +34,14 @@ jobs:
             os: windows-latest
             bin_ext: ".exe"
             archive_ext: zip
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            bin_ext: ""
+            archive_ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            bin_ext: ""
+            archive_ext: tar.gz
           - target: aarch64-linux-android
             os: ubuntu-latest
             bin_ext: ""
