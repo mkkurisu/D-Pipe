@@ -1,0 +1,59 @@
+D-Pipe — Legal Notice and Attribution
+=======================================
+
+1. Upstream Attribution (`n0-computer/dumbpipe`)
+------------------------------------------------
+
+This project (`D-Pipe`, developed for SekaiLab_MC) is a fork of
+`n0-computer/dumbpipe` (v0.40.2):
+  https://github.com/n0-computer/dumbpipe
+
+Original Authors:
+  Rüdiger Klaehn <rklaehn@protonmail.com> and the n0 team (number 0, Inc.)
+
+The upstream `dumbpipe` codebase is dual-licensed under the MIT License and the
+Apache License, Version 2.0. The original upstream license files (`LICENSE-MIT`
+and `LICENSE-APACHE`) and all original copyright notices in the source files are
+preserved verbatim in this repository.
+
+
+2. Fork License (GNU General Public License v3.0)
+-------------------------------------------------
+
+All new components, modifications, and enhancements introduced in this fork
+(including UDP / QUIC datagram bridging, multi-protocol ALPN routing for
+`sekailab/tcp/1` and `sekailab/udp/1`, CGNAT keep-alive tuning, `TCP_NODELAY`,
+automatic reconnect backoff, NDJSON status reporting, and cross-compilation
+build workflows) are licensed under the GNU General Public License, Version 3.0
+(`GPL-3.0-only`).
+
+The complete text of the GNU General Public License v3.0 is provided in the
+`LICENSE` file in the root directory of this repository.
+
+In accordance with GPLv3 compatibility with MIT and Apache-2.0, the combined
+D-Pipe project and compiled binaries are distributed under the terms of the GNU
+General Public License v3.0 (`LICENSE`), while upstream `dumbpipe` code remains
+available under its original `MIT OR Apache-2.0` terms (`LICENSE-MIT`,
+`LICENSE-APACHE`).
+
+
+3. Direct Runtime Dependencies
+------------------------------
+
+All direct runtime dependencies are permissively licensed (MIT or
+MIT / Apache-2.0) and compatible with GPLv3:
+
+| Crate | Locked Version | License |
+| --- | --- | --- |
+| `bytes` | 1.12.2 | MIT |
+| `clap` | 4.6.8 | MIT OR Apache-2.0 |
+| `data-encoding` | 2.11.1 | MIT |
+| `hex` | 0.4.3 | MIT OR Apache-2.0 |
+| `iroh` | 1.5.0 | MIT OR Apache-2.0 |
+| `iroh-tickets` | 1.0.0 | MIT OR Apache-2.0 |
+| `n0-error` | 1.0.3 | MIT OR Apache-2.0 |
+| `noq` | 1.5.0 | MIT OR Apache-2.0 |
+| `tokio` | 1.54.1 | MIT |
+| `tokio-util` | 0.7.20 | MIT |
+| `tracing` | 0.1.44 | MIT |
+| `tracing-subscriber` | 0.3.23 | MIT |

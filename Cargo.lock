@@ -646,6 +646,7 @@ dependencies = [
 name = "dumbpipe"
 version = "0.40.2"
 dependencies = [
+ "bytes",
  "clap",
  "data-encoding",
  "duct",

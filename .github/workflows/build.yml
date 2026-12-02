@@ -1,0 +1,150 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            bin_ext: ""
+            archive_ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin_ext: ".exe"
+            archive_ext: zip
+          - target: aarch64-linux-android
+            os: ubuntu-latest
+            bin_ext: ""
+            archive_ext: tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Configure Android NDK toolchain
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_root="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk_root" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
+            ndk_root="$(ls -d "${ANDROID_HOME}/ndk"/* | sort -V | tail -n1)"
+          fi
+          if [ -z "$ndk_root" ] || [ ! -d "$ndk_root" ]; then
+            echo "Android NDK not found on runner" >&2
+            exit 1
+          fi
+          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$toolchain/aarch64-linux-android24-clang"
+            echo "CC_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang"
+            echo "CXX_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang++"
+            echo "AR_aarch64_linux_android=$toolchain/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$CARGO_TARGET"
+
+      - name: Package release archive
+        shell: bash
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          staging="staging/dumbpipe-${CARGO_TARGET}"
+          mkdir -p "$staging" dist
+          cp "target/${CARGO_TARGET}/release/dumbpipe${BIN_EXT}" "$staging/"
+          cp LICENSE LICENSE-MIT LICENSE-APACHE NOTICE "$staging/"
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            (cd "$staging" && 7z a "../../dist/dumbpipe-${CARGO_TARGET}.zip" .)
+          else
+            tar -czf "dist/dumbpipe-${CARGO_TARGET}.tar.gz" -C "$staging" .
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dumbpipe-${{ matrix.target }}
+          path: dist/dumbpipe-${{ matrix.target }}.${{ matrix.archive_ext }}
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          sha256sum dumbpipe-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-artifacts/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-artifacts/* \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi

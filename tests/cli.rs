@@ -548,3 +548,58 @@ fn logs_go_to_stderr() {
         "expected tracing output on stderr"
     );
 }
+
+#[test]
+fn generate_ticket_json() {
+    let output = std::process::Command::new(dumbpipe_bin())
+        .args(["generate-ticket", "--json"])
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "generate-ticket --json failed");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let line = stdout.trim();
+    assert!(
+        line.starts_with('{') && line.ends_with('}'),
+        "expected JSON object, got: {line}"
+    );
+    assert!(line.contains("\"type\":\"ticket\""), "got: {line}");
+    assert!(line.contains("\"ticket\":\"endpoint"), "got: {line}");
+    assert!(line.contains("\"endpoint_id\":\""), "got: {line}");
+}
+
+#[test]
+fn listen_dual_requires_protocol() {
+    let output = std::process::Command::new(dumbpipe_bin())
+        .args(["listen-dual", "--json"])
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("\"type\":\"error\""),
+        "expected JSON error line, got: {stdout}"
+    );
+}
+
+#[test]
+fn connect_dual_requires_protocol() {
+    let ticket_out = std::process::Command::new(dumbpipe_bin())
+        .arg("generate-ticket")
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(ticket_out.status.success());
+    let ticket = String::from_utf8(ticket_out.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let output = std::process::Command::new(dumbpipe_bin())
+        .args(["connect-dual", &ticket])
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}

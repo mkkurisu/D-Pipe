@@ -1,7 +1,15 @@
+// Copyright (c) n0-computer/dumbpipe contributors (MIT OR Apache-2.0).
+// SekaiLab / D-Pipe modifications are licensed under GPL-3.0-only.
+
 //! Command line arguments.
+
+mod dual;
+mod status;
+mod tcp;
+mod udp;
+
 use std::{
-    io,
-    net::{SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
+    net::{SocketAddrV4, SocketAddrV6, ToSocketAddrs},
     str::FromStr,
     time::Duration,
 };
@@ -9,23 +17,28 @@ use std::{
 use clap::{Parser, Subcommand};
 use dumbpipe::EndpointTicket;
 use iroh::{
-    endpoint::{presets, Accepting},
+    endpoint::{presets, Accepting, QuicTransportConfig, VarInt},
     Endpoint, EndpointAddr, SecretKey,
 };
-use n0_error::{bail_any, ensure_any, AnyError, Result, StdResultExt};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    select,
-    time::timeout,
-};
+use n0_error::{bail_any, ensure_any, Result, StdResultExt};
+use tokio::{io::AsyncWriteExt, select, time::timeout};
 use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use {
-    std::path::PathBuf,
+    std::{io, path::PathBuf, sync::Arc},
     tokio::net::{UnixListener, UnixStream},
 };
 
-const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::{
+    status::{JsonEmitter, PeerTracker},
+    tcp::next_backoff,
+};
+
+pub(crate) const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 30_000;
+const QUIC_DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
+const STDIO_CONNECT_ATTEMPTS: u32 = 5;
 
 /// Create a dumb pipe between two machines, using an iroh endpoint.
 ///
@@ -44,6 +57,10 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Parser, Debug)]
 #[clap(version)]
 pub struct Args {
+    /// Emit newline-delimited JSON ticket and connection status events to stdout.
+    #[clap(long, global = true)]
+    pub json: bool,
+
     #[clap(subcommand)]
     pub command: Commands,
 }
@@ -85,6 +102,24 @@ pub enum Commands {
     /// As far as the endpoint is concerned, this is connecting. But it is
     /// listening on a TCP socket for which you have to specify the interface and port.
     ConnectTcp(ConnectTcpArgs),
+
+    /// Listen on an endpoint and forward incoming QUIC datagrams to the specified
+    /// UDP host and port (e.g. Minecraft Bedrock / Geyser).
+    ///
+    /// Allocates an isolated local ephemeral UDP socket per connected peer so RakNet
+    /// distinguishes players by source port.
+    ListenUdp(ListenUdpArgs),
+
+    /// Connect to an endpoint and bridge a local UDP socket over QUIC datagrams.
+    ConnectUdp(ConnectUdpArgs),
+
+    /// Listen on a single endpoint and single ticket for TCP and/or UDP traffic
+    /// using ALPN routing (Minecraft Java, Bedrock, or Geyser Cross-Play).
+    ListenDual(ListenDualArgs),
+
+    /// Connect to a dual-protocol ticket and expose local TCP and/or UDP listeners
+    /// over a single shared endpoint.
+    ConnectDual(ConnectDualArgs),
 
     #[cfg(unix)]
     /// Listen on an endpoint and forward incoming connections to the specified
@@ -143,14 +178,14 @@ pub struct CommonArgs {
 }
 
 impl CommonArgs {
-    fn alpn(&self) -> Result<Vec<u8>> {
+    pub(crate) fn alpn(&self) -> Result<Vec<u8>> {
         Ok(match &self.custom_alpn {
             Some(alpn) => parse_alpn(alpn)?,
             None => dumbpipe::ALPN.to_vec(),
         })
     }
 
-    fn is_custom_alpn(&self) -> bool {
+    pub(crate) fn is_custom_alpn(&self) -> bool {
         self.custom_alpn.is_some()
     }
 }
@@ -198,6 +233,76 @@ pub struct ConnectTcpArgs {
 }
 
 #[derive(Parser, Debug)]
+pub struct ListenUdpArgs {
+    /// Local UDP target host and port to forward packets to (e.g. 127.0.0.1:19132).
+    #[clap(long, alias = "addr")]
+    pub host: String,
+
+    /// Inactivity timeout in seconds before closing idle per-peer UDP sockets.
+    #[clap(long, default_value_t = udp::DEFAULT_UDP_IDLE_TIMEOUT_SECS)]
+    pub udp_idle_timeout: u64,
+
+    #[clap(flatten)]
+    pub common: CommonArgs,
+}
+
+#[derive(Parser, Debug)]
+pub struct ConnectUdpArgs {
+    /// Local UDP interface and port to listen on (e.g. 127.0.0.1:19132).
+    #[clap(long)]
+    pub addr: String,
+
+    /// The endpoint to connect to
+    pub ticket: EndpointTicket,
+
+    /// Inactivity timeout in seconds before closing idle secondary UDP sessions.
+    #[clap(long, default_value_t = udp::DEFAULT_UDP_IDLE_TIMEOUT_SECS)]
+    pub udp_idle_timeout: u64,
+
+    #[clap(flatten)]
+    pub common: CommonArgs,
+}
+
+#[derive(Parser, Debug)]
+pub struct ListenDualArgs {
+    /// Optional local TCP target host:port (e.g. 127.0.0.1:25565 for Minecraft Java).
+    #[clap(long)]
+    pub tcp: Option<String>,
+
+    /// Optional local UDP target host:port (e.g. 127.0.0.1:19132 for Bedrock/Geyser).
+    #[clap(long)]
+    pub udp: Option<String>,
+
+    /// Inactivity timeout in seconds before closing idle per-peer UDP sockets.
+    #[clap(long, default_value_t = udp::DEFAULT_UDP_IDLE_TIMEOUT_SECS)]
+    pub udp_idle_timeout: u64,
+
+    #[clap(flatten)]
+    pub common: CommonArgs,
+}
+
+#[derive(Parser, Debug)]
+pub struct ConnectDualArgs {
+    /// The endpoint to connect to
+    pub ticket: EndpointTicket,
+
+    /// Optional local TCP listen address (e.g. 127.0.0.1:25565 for Minecraft Java).
+    #[clap(long)]
+    pub tcp: Option<String>,
+
+    /// Optional local UDP listen address (e.g. 127.0.0.1:19132 for Bedrock/Geyser).
+    #[clap(long)]
+    pub udp: Option<String>,
+
+    /// Inactivity timeout in seconds before closing idle secondary UDP sessions.
+    #[clap(long, default_value_t = udp::DEFAULT_UDP_IDLE_TIMEOUT_SECS)]
+    pub udp_idle_timeout: u64,
+
+    #[clap(flatten)]
+    pub common: CommonArgs,
+}
+
+#[derive(Parser, Debug)]
 pub struct ConnectArgs {
     /// The endpoint to connect to
     pub ticket: EndpointTicket,
@@ -235,61 +340,10 @@ pub struct ConnectUnixArgs {
     pub common: CommonArgs,
 }
 
-/// Copy from a reader to a noq stream.
-///
-/// Will send a reset to the other side if the operation is cancelled, and fail
-/// with an error.
-///
-/// Returns the number of bytes copied in case of success.
-async fn copy_to_noq(
-    mut from: impl AsyncRead + Unpin,
-    mut send: noq::SendStream,
-    token: CancellationToken,
-) -> io::Result<u64> {
-    tracing::trace!("copying to noq");
-    tokio::select! {
-        res = tokio::io::copy(&mut from, &mut send) => {
-            let size = res?;
-            send.finish()?;
-            // Wait for the remote to acknowledge it has received all of the data.
-            // Closing the endpoint too soon after `finish` may otherwise drop data still in flight.
-            send.stopped().await.map_err(io::Error::other)?;
-            Ok(size)
-        }
-        _ = token.cancelled() => {
-            // send a reset to the other side immediately
-            send.reset(0u8.into()).ok();
-            Err(io::Error::other("cancelled"))
-        }
-    }
-}
-
-/// Copy from a noq stream to a writer.
-///
-/// Will send stop to the other side if the operation is cancelled, and fail
-/// with an error.
-///
-/// Returns the number of bytes copied in case of success.
-async fn copy_from_noq(
-    mut recv: noq::RecvStream,
-    mut to: impl AsyncWrite + Unpin,
-    token: CancellationToken,
-) -> io::Result<u64> {
-    tokio::select! {
-        res = tokio::io::copy(&mut recv, &mut to) => {
-            Ok(res?)
-        },
-        _ = token.cancelled() => {
-            recv.stop(0u8.into()).ok();
-            Err(io::Error::other("cancelled"))
-        }
-    }
-}
-
 /// Get the secret key or generate a new one.
 ///
 /// Print the secret key to stderr if it was generated, so the user can save it.
-fn get_or_create_secret() -> Result<SecretKey> {
+pub(crate) fn get_or_create_secret() -> Result<SecretKey> {
     match std::env::var("IROH_SECRET") {
         Ok(secret) => SecretKey::from_str(&secret).std_context("invalid secret"),
         Err(_) => {
@@ -303,15 +357,24 @@ fn get_or_create_secret() -> Result<SecretKey> {
     }
 }
 
-/// Create a new iroh endpoint.
-async fn create_endpoint(
+/// Create a new iroh endpoint configured with CGNAT-resilient QUIC keep-alives and
+/// datagram buffers.
+pub(crate) async fn create_endpoint(
     secret_key: SecretKey,
     common: &CommonArgs,
     alpns: Vec<Vec<u8>>,
 ) -> Result<Endpoint> {
+    let transport_config = QuicTransportConfig::builder()
+        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MS).into()))
+        .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES))
+        .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES)
+        .build();
+
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
-        .alpns(alpns);
+        .alpns(alpns)
+        .transport_config(transport_config);
     if let Some(addr) = common.ipv4_addr {
         builder = builder.bind_addr(addr)?;
     }
@@ -322,66 +385,67 @@ async fn create_endpoint(
     Ok(endpoint)
 }
 
-fn cancel_token<T>(token: CancellationToken) -> impl Fn(T) -> T {
-    move |x| {
-        token.cancel();
-        x
+/// Creates a ticket that only includes the id and any relay urls.
+pub(crate) fn create_short_ticket(addr: &EndpointAddr) -> EndpointTicket {
+    let mut short = EndpointAddr::new(addr.id);
+    for relay_url in addr.relay_urls() {
+        short = short.with_relay_url(relay_url.clone());
     }
+    short.into()
 }
 
-/// Bidirectionally forward data from a noq stream and an arbitrary tokio
-/// reader/writer pair, aborting both sides when either one forwarder is done,
-/// or when control-c is pressed.
-async fn forward_bidi(
-    from1: impl AsyncRead + Send + Sync + Unpin + 'static,
-    to1: impl AsyncWrite + Send + Sync + Unpin + 'static,
-    from2: noq::RecvStream,
-    to2: noq::SendStream,
-) -> Result<()> {
-    let token1 = CancellationToken::new();
-    let token2 = token1.clone();
-    let token3 = token1.clone();
-    let forward_from_stdin = tokio::spawn(async move {
-        copy_to_noq(from1, to2, token1.clone())
-            .await
-            .map_err(cancel_token(token1))
-    });
-    let forward_to_stdout = tokio::spawn(async move {
-        copy_from_noq(from2, to1, token2.clone())
-            .await
-            .map_err(cancel_token(token2))
-    });
-    let _control_c = tokio::spawn(async move {
-        tokio::signal::ctrl_c().await?;
-        token3.cancel();
-        io::Result::Ok(())
-    });
-    forward_to_stdout.await.anyerr()?.anyerr()?;
-    forward_from_stdin.await.anyerr()?.anyerr()?;
-    Ok(())
+fn spawn_ctrl_c_watcher(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let ctrl_c_token = shutdown.clone();
+        select! {
+            _ = ctrl_c_token.cancelled() => {}
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    shutdown.cancel();
+                }
+            }
+        }
+    })
 }
 
-async fn listen_stdio(args: ListenArgs) -> Result<()> {
+async fn listen_stdio(args: ListenArgs, emitter: JsonEmitter) -> Result<()> {
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
     // wait for the endpoint to figure out its home relay and addresses before making a ticket
-    if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
         eprintln!("Warning: Failed to connect to the home relay");
     }
     let addr = endpoint.addr();
     let short = create_short_ticket(&addr);
-    let ticket = EndpointTicket::new(addr);
+    let ticket = EndpointTicket::new(addr.clone());
 
-    // print the ticket on stderr so it doesn't interfere with the data itself
-    //
-    // note that the tests rely on the ticket being the last thing printed
-    eprintln!("Listening. To connect, use:\ndumbpipe connect {ticket}");
-    if args.common.verbose > 0 {
-        eprintln!("or:\ndumbpipe connect {short}");
+    if emitter.is_enabled() {
+        emitter.emit_ticket(
+            &ticket.to_string(),
+            &addr.id.to_string(),
+            Some(&short.to_string()),
+        );
+    } else {
+        // print the ticket on stderr so it doesn't interfere with the data itself
+        //
+        // note that the tests rely on the ticket being the last thing printed
+        eprintln!("Listening. To connect, use:\ndumbpipe connect {ticket}");
+        if args.common.verbose > 0 {
+            eprintln!("or:\ndumbpipe connect {short}");
+        }
     }
 
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let ctrl_c_task = spawn_ctrl_c_watcher(shutdown.clone());
+
     loop {
-        let Some(connecting) = endpoint.accept().await else {
+        let incoming = select! {
+            _ = shutdown.cancelled() => None,
+            res = endpoint.accept() => res,
+        };
+        let Some(connecting) = incoming else {
             break;
         };
         let connection = match connecting.await {
@@ -409,33 +473,86 @@ async fn listen_stdio(args: ListenArgs) -> Result<()> {
             r.read_exact(&mut buf).await.anyerr()?;
             ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
         }
+        let _guard = tracker.register(connection.clone());
         if args.recv_only {
             tracing::info!(
                 "forwarding stdout to {} (ignoring stdin)",
                 remote_endpoint_id
             );
-            forward_bidi(tokio::io::empty(), tokio::io::stdout(), r, s).await?;
+            tcp::forward_bidi(
+                tokio::io::empty(),
+                tokio::io::stdout(),
+                r,
+                s,
+                shutdown.clone(),
+            )
+            .await?;
         } else {
             tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
-            forward_bidi(tokio::io::stdin(), tokio::io::stdout(), r, s).await?;
+            tcp::forward_bidi(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                r,
+                s,
+                shutdown.clone(),
+            )
+            .await?;
         }
         // stop accepting connections after the first successful one
         break;
     }
+
+    shutdown.cancel();
+    let _ = ctrl_c_task.await;
+    let _ = reporter.await;
     endpoint.close().await;
     Ok(())
 }
 
-async fn connect_stdio(args: ConnectArgs) -> Result<()> {
+async fn connect_stdio(args: ConnectArgs, emitter: JsonEmitter) -> Result<()> {
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![]).await?;
     let addr = args.ticket.endpoint_addr();
     let remote_endpoint_id = addr.id;
-    // connect to the remote, try only once
-    let connection = endpoint
-        .connect(addr.clone(), &args.common.alpn()?)
-        .await
-        .anyerr()?;
+    let alpn = args.common.alpn()?;
+
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let ctrl_c_task = spawn_ctrl_c_watcher(shutdown.clone());
+
+    let mut backoff = Duration::from_millis(500);
+    let mut attempt: u32 = 0;
+    let connection = loop {
+        attempt = attempt.saturating_add(1);
+        let res = select! {
+            _ = shutdown.cancelled() => bail_any!("cancelled before connecting"),
+            res = endpoint.connect(addr.clone(), &alpn) => res,
+        };
+        match res {
+            Ok(conn) => break conn,
+            Err(err) if attempt < STDIO_CONNECT_ATTEMPTS => {
+                let reason = err.to_string();
+                tracing::warn!(
+                    "connect attempt {attempt} failed: {reason}; retrying in {backoff:?}"
+                );
+                emitter.emit_reconnecting(
+                    "stdio",
+                    attempt,
+                    u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                    &reason,
+                );
+                select! {
+                    _ = shutdown.cancelled() => bail_any!("cancelled during reconnect"),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = next_backoff(backoff);
+            }
+            Err(err) => return Err(err).anyerr(),
+        }
+    };
+
+    let _guard = tracker.register(connection.clone());
     tracing::info!("connected to {}", remote_endpoint_id);
     // open a bidi stream, try only once
     let (mut s, r) = connection.open_bi().await.anyerr()?;
@@ -452,101 +569,79 @@ async fn connect_stdio(args: ConnectArgs) -> Result<()> {
             "forwarding stdout to {} (ignoring stdin)",
             remote_endpoint_id
         );
-        forward_bidi(tokio::io::empty(), tokio::io::stdout(), r, s).await?;
+        tcp::forward_bidi(
+            tokio::io::empty(),
+            tokio::io::stdout(),
+            r,
+            s,
+            shutdown.clone(),
+        )
+        .await?;
     } else {
         tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
-        forward_bidi(tokio::io::stdin(), tokio::io::stdout(), r, s).await?;
+        tcp::forward_bidi(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            r,
+            s,
+            shutdown.clone(),
+        )
+        .await?;
     }
     tokio::io::stdout().flush().await.anyerr()?;
+
+    shutdown.cancel();
+    let _ = ctrl_c_task.await;
+    let _ = reporter.await;
     endpoint.close().await;
     Ok(())
 }
 
 /// Listen on a tcp port and forward incoming connections to an endpoint.
-async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
-    let addrs = args
+async fn connect_tcp(args: ConnectTcpArgs, emitter: JsonEmitter) -> Result<()> {
+    let addrs: Vec<_> = args
         .addr
         .to_socket_addrs()
-        .std_context(format!("invalid host string {}", args.addr))?;
+        .std_context(format!("invalid host string {}", args.addr))?
+        .collect();
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![])
         .await
         .std_context("unable to bind endpoint")?;
-    tracing::info!("tcp listening on {:?}", addrs);
 
     // Wait for our own endpoint to be ready before trying to connect.
-    if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
         eprintln!("Warning: Failed to connect to the home relay");
     }
 
-    let tcp_listener = match tokio::net::TcpListener::bind(addrs.as_slice()).await {
-        Ok(tcp_listener) => tcp_listener,
-        Err(cause) => {
-            tracing::error!("error binding tcp socket to {:?}: {}", addrs, cause);
-            return Ok(());
-        }
-    };
-    async fn handle_tcp_accept(
-        next: io::Result<(tokio::net::TcpStream, SocketAddr)>,
-        addr: EndpointAddr,
-        endpoint: Endpoint,
-        handshake: bool,
-        alpn: &[u8],
-    ) -> Result<()> {
-        let (tcp_stream, tcp_addr) = next.std_context("error accepting tcp connection")?;
-        let (tcp_recv, tcp_send) = tcp_stream.into_split();
-        tracing::info!("got tcp connection from {}", tcp_addr);
-        let remote_endpoint_id = addr.id;
-        let connection = endpoint
-            .connect(addr, alpn)
-            .await
-            .std_context(format!("error connecting to {remote_endpoint_id}"))?;
-        let (mut endpoint_send, endpoint_recv) = connection
-            .open_bi()
-            .await
-            .std_context(format!("error opening bidi stream to {remote_endpoint_id}"))?;
-        // send the handshake unless we are using a custom alpn
-        // when using a custom alpn, everything is up to the user
-        if handshake {
-            // the connecting side must write first. we don't know if there will be something
-            // on stdin, so just write a handshake.
-            endpoint_send
-                .write_all(&dumbpipe::HANDSHAKE)
-                .await
-                .anyerr()?;
-        }
-        forward_bidi(tcp_recv, tcp_send, endpoint_recv, endpoint_send).await?;
-        Ok::<_, AnyError>(())
-    }
-    let addr = args.ticket.endpoint_addr();
-    loop {
-        // also wait for ctrl-c here so we can use it before accepting a connection
-        let next = tokio::select! {
-            stream = tcp_listener.accept() => stream,
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("got ctrl-c, exiting");
-                break;
-            }
-        };
-        let endpoint = endpoint.clone();
-        let addr = addr.clone();
-        let handshake = !args.common.is_custom_alpn();
-        let alpn = args.common.alpn()?;
-        tokio::spawn(async move {
-            if let Err(cause) = handle_tcp_accept(next, addr, endpoint, handshake, &alpn).await {
-                // log error at warn level
-                //
-                // we should know about it, but it's not fatal
-                tracing::warn!("error handling connection: {}", cause);
-            }
-        });
-    }
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let ctrl_c_task = spawn_ctrl_c_watcher(shutdown.clone());
+
+    emitter.emit_listening(Some(&args.addr), None);
+
+    let res = tcp::run_tcp_connector(
+        endpoint.clone(),
+        args.ticket.endpoint_addr().clone(),
+        addrs,
+        args.common.alpn()?,
+        !args.common.is_custom_alpn(),
+        tracker,
+        emitter,
+        shutdown.clone(),
+    )
+    .await;
+
+    shutdown.cancel();
+    let _ = ctrl_c_task.await;
+    let _ = reporter.await;
     endpoint.close().await;
-    Ok(())
+    res
 }
 
 /// Listen on an endpoint and forward incoming connections to a tcp socket.
-async fn listen_tcp(args: ListenTcpArgs) -> Result<()> {
+async fn listen_tcp(args: ListenTcpArgs, emitter: JsonEmitter) -> Result<()> {
     let addrs = match args.host.to_socket_addrs() {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
         Err(e) => bail_any!("invalid host string {}: {}", args.host, e),
@@ -554,22 +649,32 @@ async fn listen_tcp(args: ListenTcpArgs) -> Result<()> {
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
     // wait for the endpoint to figure out its address before making a ticket
-    if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
         eprintln!("Warning: Failed to connect to the home relay");
     }
     let addr = endpoint.addr();
     let short = create_short_ticket(&addr);
-    let ticket = EndpointTicket::new(addr);
+    let ticket = EndpointTicket::new(addr.clone());
 
-    // print the ticket on stderr so it doesn't interfere with the data itself
-    //
-    // note that the tests rely on the ticket being the last thing printed
-    eprintln!("Forwarding incoming requests to '{}'.", args.host);
-    eprintln!("To connect, use e.g.:");
-    eprintln!("dumbpipe connect-tcp {ticket}");
-    if args.common.verbose > 0 {
-        eprintln!("or:\ndumbpipe connect-tcp {short}");
+    if emitter.is_enabled() {
+        emitter.emit_ticket(
+            &ticket.to_string(),
+            &addr.id.to_string(),
+            Some(&short.to_string()),
+        );
+        emitter.emit_listening(Some(&args.host), None);
+    } else {
+        // print the ticket on stderr so it doesn't interfere with the data itself
+        //
+        // note that the tests rely on the ticket being the last thing printed
+        eprintln!("Forwarding incoming requests to '{}'.", args.host);
+        eprintln!("To connect, use e.g.:");
+        eprintln!("dumbpipe connect-tcp {ticket}");
+        if args.common.verbose > 0 {
+            eprintln!("or:\ndumbpipe connect-tcp {short}");
+        }
     }
+
     tracing::info!("endpoint id is {}", ticket.endpoint_addr().id);
     tracing::info!(
         "relay url is {:?}",
@@ -580,39 +685,29 @@ async fn listen_tcp(args: ListenTcpArgs) -> Result<()> {
             .map_or("None".to_string(), |url| url.to_string())
     );
 
-    // handle a new incoming connection on the endpoint
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let handshake = !args.common.is_custom_alpn();
+
     async fn handle_endpoint_accept(
         accepting: Accepting,
         addrs: Vec<std::net::SocketAddr>,
         handshake: bool,
+        tracker: PeerTracker,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         let connection = accepting.await.std_context("error accepting connection")?;
-        let remote_endpoint_id = &connection.remote_id();
-        tracing::info!("got connection from {}", remote_endpoint_id);
-        let (s, mut r) = connection
-            .accept_bi()
-            .await
-            .std_context("error accepting stream")?;
-        tracing::info!("accepted bidi stream from {}", remote_endpoint_id);
-        if handshake {
-            // read the handshake and verify it
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
-            r.read_exact(&mut buf).await.anyerr()?;
-            ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
-        }
-        let connection = tokio::net::TcpStream::connect(addrs.as_slice())
-            .await
-            .std_context(format!("error connecting to {addrs:?}"))?;
-        let (read, write) = connection.into_split();
-        forward_bidi(read, write, r, s).await?;
-        Ok(())
+        tcp::handle_tcp_connection(connection, addrs, handshake, tracker, shutdown).await
     }
 
     loop {
         let incoming = select! {
             incoming = endpoint.accept() => incoming,
             _ = tokio::signal::ctrl_c() => {
-                eprintln!("got ctrl-c, exiting");
+                if !emitter.is_enabled() {
+                    eprintln!("got ctrl-c, exiting");
+                }
                 break;
             }
         };
@@ -623,62 +718,196 @@ async fn listen_tcp(args: ListenTcpArgs) -> Result<()> {
             Ok(accepting) => accepting,
             Err(err) => {
                 tracing::warn!("error accepting connection: {err}");
-                // if accept fails, we want to continue accepting connections
                 continue;
             }
         };
         let addrs = addrs.clone();
-        let handshake = !args.common.is_custom_alpn();
+        let tracker = tracker.clone();
+        let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            if let Err(cause) = handle_endpoint_accept(accepting, addrs, handshake).await {
-                // log error at warn level
-                //
-                // we should know about it, but it's not fatal
+            if let Err(cause) =
+                handle_endpoint_accept(accepting, addrs, handshake, tracker, task_shutdown).await
+            {
                 tracing::warn!("error handling connection: {}", cause);
             }
         });
     }
+
+    shutdown.cancel();
+    let _ = reporter.await;
     endpoint.close().await;
     Ok(())
 }
 
-/// Creates a ticket that only includes the id and any relay urls
-fn create_short_ticket(addr: &EndpointAddr) -> EndpointTicket {
-    let mut short = EndpointAddr::new(addr.id);
-    for relay_url in addr.relay_urls() {
-        short = short.with_relay_url(relay_url.clone());
+/// Listen on an endpoint and forward incoming QUIC datagrams to a local UDP target.
+async fn listen_udp(args: ListenUdpArgs, emitter: JsonEmitter) -> Result<()> {
+    let target_addr = udp::resolve_udp_addr(&args.host)?;
+    let alpn = if args.common.is_custom_alpn() {
+        args.common.alpn()?
+    } else {
+        dumbpipe::ALPN_UDP.to_vec()
+    };
+    let secret_key = get_or_create_secret()?;
+    let endpoint = create_endpoint(secret_key, &args.common, vec![alpn]).await?;
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
+        eprintln!("Warning: Failed to connect to the home relay");
     }
-    short.into()
+
+    let addr = endpoint.addr();
+    let short = create_short_ticket(&addr);
+    let ticket = EndpointTicket::new(addr.clone());
+
+    if emitter.is_enabled() {
+        emitter.emit_ticket(
+            &ticket.to_string(),
+            &addr.id.to_string(),
+            Some(&short.to_string()),
+        );
+        emitter.emit_listening(None, Some(&args.host));
+    } else {
+        eprintln!("Forwarding incoming UDP datagrams to '{}'.", args.host);
+        eprintln!("To connect, use e.g.:");
+        eprintln!("dumbpipe connect-udp --addr 127.0.0.1:19132 {ticket}");
+        if args.common.verbose > 0 {
+            eprintln!("or:\ndumbpipe connect-udp --addr 127.0.0.1:19132 {short}");
+        }
+    }
+
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let idle_timeout = Duration::from_secs(args.udp_idle_timeout);
+
+    loop {
+        let incoming = select! {
+            incoming = endpoint.accept() => incoming,
+            _ = tokio::signal::ctrl_c() => {
+                if !emitter.is_enabled() {
+                    eprintln!("got ctrl-c, exiting");
+                }
+                break;
+            }
+        };
+        let Some(incoming) = incoming else {
+            break;
+        };
+        let accepting = match incoming.accept() {
+            Ok(accepting) => accepting,
+            Err(err) => {
+                tracing::warn!("error accepting UDP connection: {err}");
+                continue;
+            }
+        };
+        let tracker = tracker.clone();
+        let task_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let connection = match accepting.await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!("error completing UDP handshake: {err}");
+                    return;
+                }
+            };
+            if let Err(cause) = udp::handle_udp_connection(
+                connection,
+                target_addr,
+                idle_timeout,
+                tracker,
+                task_shutdown,
+            )
+            .await
+            {
+                tracing::warn!("error handling UDP session: {cause}");
+            }
+        });
+    }
+
+    shutdown.cancel();
+    let _ = reporter.await;
+    endpoint.close().await;
+    Ok(())
+}
+
+/// Bind a local UDP socket and forward datagrams to a remote endpoint over QUIC datagrams.
+async fn connect_udp(args: ConnectUdpArgs, emitter: JsonEmitter) -> Result<()> {
+    let local_bind = udp::resolve_udp_addr(&args.addr)?;
+    let alpn = if args.common.is_custom_alpn() {
+        args.common.alpn()?
+    } else {
+        dumbpipe::ALPN_UDP.to_vec()
+    };
+    let secret_key = get_or_create_secret()?;
+    let endpoint = create_endpoint(secret_key, &args.common, vec![])
+        .await
+        .std_context("unable to bind endpoint")?;
+
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
+        eprintln!("Warning: Failed to connect to the home relay");
+    }
+
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let ctrl_c_task = spawn_ctrl_c_watcher(shutdown.clone());
+
+    emitter.emit_listening(None, Some(&args.addr));
+
+    let res = udp::run_udp_connector(
+        endpoint.clone(),
+        args.ticket.endpoint_addr().clone(),
+        local_bind,
+        alpn,
+        Duration::from_secs(args.udp_idle_timeout),
+        tracker,
+        emitter,
+        shutdown.clone(),
+    )
+    .await;
+
+    shutdown.cancel();
+    let _ = ctrl_c_task.await;
+    let _ = reporter.await;
+    endpoint.close().await;
+    res
 }
 
 #[cfg(unix)]
 /// Listen on an endpoint and forward incoming connections to a Unix socket.
-async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
+async fn listen_unix(args: ListenUnixArgs, emitter: JsonEmitter) -> Result<()> {
     let socket_path = args.socket_path.clone();
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
     // wait for the endpoint to figure out its address before making a ticket
-    if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
         eprintln!("Warning: Failed to connect to the home relay");
     }
     let addr = endpoint.addr();
     let short = create_short_ticket(&addr);
-    let ticket = EndpointTicket::new(addr);
+    let ticket = EndpointTicket::new(addr.clone());
 
-    // print the ticket on stderr so it doesn't interfere with the data itself
-    //
-    // note that the tests rely on the ticket being the last thing printed
-    eprintln!(
-        "Forwarding incoming requests to '{}'.",
-        socket_path.display()
-    );
-    eprintln!("To connect, use e.g.:");
-    eprintln!("dumbpipe connect-unix --socket-path /path/to/client.sock {ticket}");
-    eprintln!("dumbpipe connect-tcp --addr 127.0.0.1:8080 {ticket}");
-    if args.common.verbose > 0 {
-        eprintln!("or:\ndumbpipe connect-unix --socket-path /path/to/client.sock {short}");
-        eprintln!("dumbpipe connect-tcp --addr 127.0.0.1:8080 {short}");
+    if emitter.is_enabled() {
+        emitter.emit_ticket(
+            &ticket.to_string(),
+            &addr.id.to_string(),
+            Some(&short.to_string()),
+        );
+    } else {
+        // print the ticket on stderr so it doesn't interfere with the data itself
+        //
+        // note that the tests rely on the ticket being the last thing printed
+        eprintln!(
+            "Forwarding incoming requests to '{}'.",
+            socket_path.display()
+        );
+        eprintln!("To connect, use e.g.:");
+        eprintln!("dumbpipe connect-unix --socket-path /path/to/client.sock {ticket}");
+        eprintln!("dumbpipe connect-tcp --addr 127.0.0.1:8080 {ticket}");
+        if args.common.verbose > 0 {
+            eprintln!("or:\ndumbpipe connect-unix --socket-path /path/to/client.sock {short}");
+            eprintln!("dumbpipe connect-tcp --addr 127.0.0.1:8080 {short}");
+        }
     }
+
     tracing::info!("endpoint id is {}", ticket.endpoint_addr().id);
     tracing::info!(
         "relay url is {:?}",
@@ -689,14 +918,22 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
             .map_or("None".to_string(), |url| url.to_string())
     );
 
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+    let handshake = !args.common.is_custom_alpn();
+
     // handle a new incoming connection on the endpoint
     async fn handle_endpoint_accept(
         accepting: Accepting,
         socket_path: PathBuf,
         handshake: bool,
+        tracker: PeerTracker,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         tracing::trace!("accepting connection");
         let connection = accepting.await.std_context("error accepting connection")?;
+        let _guard = tracker.register(connection.clone());
         let remote_endpoint_id = &connection.remote_id();
         tracing::info!("got connection from {}", remote_endpoint_id);
         let (s, mut r) = connection
@@ -719,7 +956,7 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
         tracing::trace!("connected to backend socket");
         let (read, write) = connection.into_split();
         tracing::trace!("starting forward_bidi");
-        forward_bidi(read, write, r, s).await?;
+        tcp::forward_bidi(read, write, r, s, shutdown).await?;
         tracing::trace!("forward_bidi finished");
         Ok(())
     }
@@ -728,7 +965,9 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
         let incoming = select! {
             incoming = endpoint.accept() => incoming,
             _ = tokio::signal::ctrl_c() => {
-                eprintln!("got ctrl-c, exiting");
+                if !emitter.is_enabled() {
+                    eprintln!("got ctrl-c, exiting");
+                }
                 break;
             }
         };
@@ -739,21 +978,24 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
             Ok(accepting) => accepting,
             Err(err) => {
                 tracing::warn!("error accepting connection: {err}");
-                // if accept fails, we want to continue accepting connections
                 continue;
             }
         };
         let socket_path = socket_path.clone();
-        let handshake = !args.common.is_custom_alpn();
+        let tracker = tracker.clone();
+        let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            if let Err(cause) = handle_endpoint_accept(accepting, socket_path, handshake).await {
-                // log error at warn level
-                //
-                // we should know about it, but it's not fatal
+            if let Err(cause) =
+                handle_endpoint_accept(accepting, socket_path, handshake, tracker, task_shutdown)
+                    .await
+            {
                 tracing::warn!("error handling connection: {}", cause);
             }
         });
     }
+
+    shutdown.cancel();
+    let _ = reporter.await;
     endpoint.close().await;
     Ok(())
 }
@@ -777,7 +1019,7 @@ impl Drop for UnixSocketGuard {
 
 #[cfg(unix)]
 /// Listen on a Unix socket and forward connections to an endpoint.
-async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
+async fn connect_unix(args: ConnectUnixArgs, emitter: JsonEmitter) -> Result<()> {
     let socket_path = args.socket_path.clone();
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![])
@@ -786,7 +1028,7 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
     tracing::info!("unix listening on {:?}", socket_path);
 
     // Wait for our own endpoint to be ready before trying to connect.
-    if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+    if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
         eprintln!("Warning: Failed to connect to the home relay");
     }
 
@@ -797,13 +1039,23 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
         }
     }
 
-    let addr = args.ticket.endpoint_addr();
+    let addr = args.ticket.endpoint_addr().clone();
+    let alpn = args.common.alpn()?;
+    let tracker = PeerTracker::new();
+    let shutdown = CancellationToken::new();
+    let reporter = tracker.spawn_status_reporter(emitter, shutdown.clone());
+
     tracing::info!("connecting to remote endpoint: {:?}", addr);
-    let connection = endpoint
-        .connect(addr.clone(), &args.common.alpn()?)
+    let initial_connection = endpoint
+        .connect(addr.clone(), &alpn)
         .await
         .std_context("failed to connect to remote endpoint")?;
     tracing::info!("connected to remote endpoint successfully");
+
+    let (conn_tx, conn_rx) =
+        tokio::sync::watch::channel::<Option<iroh::endpoint::Connection>>(Some(initial_connection));
+    let conn_tx = Arc::new(conn_tx);
+    let accept_conn_rx = conn_rx.clone();
 
     let unix_listener = UnixListener::bind(&socket_path)
         .with_std_context(|_| format!("failed to bind Unix socket at {socket_path:?}"))?;
@@ -813,10 +1065,76 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
         path: socket_path.clone(),
     };
 
+    let supervisor = {
+        let endpoint = endpoint.clone();
+        let addr = addr.clone();
+        let alpn = alpn.clone();
+        let tracker = tracker.clone();
+        let shutdown = shutdown.clone();
+        let conn_tx = conn_tx.clone();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(500);
+            let mut attempt: u32 = 0;
+            loop {
+                let maybe_conn = conn_rx.borrow().clone();
+                if let Some(conn) = maybe_conn {
+                    let _peer_guard = tracker.register(conn.clone());
+                    let reason = select! {
+                        _ = shutdown.cancelled() => break,
+                        err = conn.closed() => err.to_string(),
+                    };
+                    let _ = conn_tx.send(None);
+                    drop(_peer_guard);
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    attempt = 1;
+                    emitter.emit_reconnecting(
+                        "unix",
+                        attempt,
+                        u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                        &reason,
+                    );
+                    select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
+
+                let res = select! {
+                    _ = shutdown.cancelled() => break,
+                    res = endpoint.connect(addr.clone(), &alpn) => res,
+                };
+                match res {
+                    Ok(conn) => {
+                        attempt = 0;
+                        backoff = Duration::from_millis(500);
+                        let _ = conn_tx.send(Some(conn));
+                    }
+                    Err(err) => {
+                        attempt = attempt.saturating_add(1);
+                        emitter.emit_reconnecting(
+                            "unix",
+                            attempt,
+                            u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                            &err.to_string(),
+                        );
+                        select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = next_backoff(backoff);
+                    }
+                }
+            }
+        })
+    };
+
     async fn handle_unix_accept(
         next: io::Result<(UnixStream, tokio::net::unix::SocketAddr)>,
         connection: iroh::endpoint::Connection,
         handshake: bool,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         tracing::trace!("handling new local connection");
         let (unix_stream, unix_addr) = next.std_context("error accepting unix connection")?;
@@ -834,8 +1152,6 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
         // when using a custom alpn, everything is up to the user
         if handshake {
             tracing::trace!("sending handshake");
-            // the connecting side must write first. we don't know if there will be something
-            // on stdin, so just write a handshake.
             endpoint_send
                 .write_all(&dumbpipe::HANDSHAKE)
                 .await
@@ -844,46 +1160,56 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
         }
 
         tracing::trace!("starting forward_bidi");
-        forward_bidi(unix_recv, unix_send, endpoint_recv, endpoint_send).await?;
+        tcp::forward_bidi(unix_recv, unix_send, endpoint_recv, endpoint_send, shutdown).await?;
         tracing::trace!("forward_bidi finished");
         Ok(())
     }
 
     tracing::info!("entering accept loop");
     loop {
-        // also wait for ctrl-c here so we can use it before accepting a connection
         let next = tokio::select! {
             stream = unix_listener.accept() => stream,
             _ = tokio::signal::ctrl_c() => {
-                eprintln!("got ctrl-c, exiting");
+                if !emitter.is_enabled() {
+                    eprintln!("got ctrl-c, exiting");
+                }
                 break;
             }
         };
         tracing::trace!("accepted a local connection");
-        let connection = connection.clone();
+        let Some(connection) = accept_conn_rx.borrow().clone() else {
+            tracing::warn!("tunnel is currently reconnecting; dropping unix connection");
+            continue;
+        };
         let handshake = !args.common.is_custom_alpn();
+        let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
             tracing::trace!("spawning handler task");
-            if let Err(cause) = handle_unix_accept(next, connection, handshake).await {
-                // log error at warn level
-                //
-                // we should know about it, but it's not fatal
+            if let Err(cause) = handle_unix_accept(next, connection, handshake, task_shutdown).await
+            {
                 tracing::warn!("error handling connection: {}", cause);
             }
             tracing::trace!("handler task finished");
         });
     }
 
+    shutdown.cancel();
+    let _ = supervisor.await;
+    let _ = reporter.await;
     endpoint.close().await;
     Ok(())
 }
 
-async fn generate_ticket() -> Result<()> {
+async fn generate_ticket(emitter: JsonEmitter) -> Result<()> {
     let secret_key = get_or_create_secret()?;
     let public_key = secret_key.public();
     let addr = EndpointAddr::new(public_key);
     let ticket = EndpointTicket::new(addr);
-    println!("{}", ticket);
+    if emitter.is_enabled() {
+        emitter.emit_ticket(&ticket.to_string(), &public_key.to_string(), None);
+    } else {
+        println!("{ticket}");
+    }
     Ok(())
 }
 
@@ -894,23 +1220,31 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
+    let emitter = JsonEmitter::new(args.json);
     let res = match args.command {
-        Commands::GenerateTicket => generate_ticket().await,
-        Commands::Listen(args) => listen_stdio(args).await,
-        Commands::ListenTcp(args) => listen_tcp(args).await,
-        Commands::Connect(args) => connect_stdio(args).await,
-        Commands::ConnectTcp(args) => connect_tcp(args).await,
+        Commands::GenerateTicket => generate_ticket(emitter).await,
+        Commands::Listen(args) => listen_stdio(args, emitter).await,
+        Commands::ListenTcp(args) => listen_tcp(args, emitter).await,
+        Commands::Connect(args) => connect_stdio(args, emitter).await,
+        Commands::ConnectTcp(args) => connect_tcp(args, emitter).await,
+        Commands::ListenUdp(args) => listen_udp(args, emitter).await,
+        Commands::ConnectUdp(args) => connect_udp(args, emitter).await,
+        Commands::ListenDual(args) => dual::listen_dual(args, emitter).await,
+        Commands::ConnectDual(args) => dual::connect_dual(args, emitter).await,
 
         #[cfg(unix)]
-        Commands::ListenUnix(args) => listen_unix(args).await,
+        Commands::ListenUnix(args) => listen_unix(args, emitter).await,
 
         #[cfg(unix)]
-        Commands::ConnectUnix(args) => connect_unix(args).await,
+        Commands::ConnectUnix(args) => connect_unix(args, emitter).await,
     };
     match res {
         Ok(()) => std::process::exit(0),
         Err(e) => {
             eprintln!("error: {e}");
+            if emitter.is_enabled() {
+                emitter.emit_error(&e.to_string());
+            }
             std::process::exit(1)
         }
     }

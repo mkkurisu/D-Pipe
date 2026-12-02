@@ -5,8 +5,8 @@ edition = "2021"
 authors = ["Rüdiger Klaehn <rklaehn@protonmail.com>", "n0 team"]
 keywords = ["netcat", "cli", "network", "p2p", "holepunching"]
 categories = ["network-programming"]
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/n0-computer/dumbpipe"
+license = "GPL-3.0-only"
+repository = "https://github.com/mkkurisu/D-Pipe"
 description = "A cli tool to pipe data over the network, with NAT hole punching"
 readme = "README.md"
 
@@ -14,6 +14,7 @@ readme = "README.md"
 rust-version = "1.91"
 
 [dependencies]
+bytes = "1"
 clap = { version = "4.4.10", features = ["derive"] }
 hex = "0.4.3"
 iroh = { version = "1.0.0", default-features = false, features = ["tls-ring"] }
@@ -34,7 +35,7 @@ tempfile = "3.8"
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = "z"
 codegen-units = 1
 lto = true
 debug = "none"
