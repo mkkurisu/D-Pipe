@@ -27,17 +27,23 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            artifact_target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             bin_ext: ""
             archive_ext: tar.gz
+            use_zigbuild: false
           - target: x86_64-pc-windows-msvc
+            artifact_target: x86_64-pc-windows-msvc
             os: windows-latest
             bin_ext: ".exe"
             archive_ext: zip
-          - target: aarch64-linux-android
+            use_zigbuild: false
+          - target: aarch64-unknown-linux-musl
+            artifact_target: aarch64-linux-android
             os: ubuntu-latest
             bin_ext: ""
             archive_ext: tar.gz
+            use_zigbuild: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,60 +61,61 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Configure Android NDK toolchain
-        if: matrix.target == 'aarch64-linux-android'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ndk_root="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          if [ -z "$ndk_root" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
-            ndk_root="$(ls -d "${ANDROID_HOME}/ndk"/* | sort -V | tail -n1)"
-          fi
-          if [ -z "$ndk_root" ] || [ ! -d "$ndk_root" ]; then
-            echo "Android NDK not found on runner" >&2
-            exit 1
-          fi
-          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "$toolchain" >> "$GITHUB_PATH"
-          {
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$toolchain/aarch64-linux-android24-clang"
-            echo "CC_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang"
-            echo "CXX_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang++"
-            echo "AR_aarch64_linux_android=$toolchain/llvm-ar"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
-          } >> "$GITHUB_ENV"
+      - name: Install Zig (static ARM64 musl cross-compiler)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-zigbuild
 
       - name: Build release binary
         shell: bash
         env:
           CARGO_TARGET: ${{ matrix.target }}
+          USE_ZIGBUILD: ${{ matrix.use_zigbuild }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "$CARGO_TARGET"
+          if [ "$USE_ZIGBUILD" = "true" ]; then
+            cargo zigbuild --locked --release --target "$CARGO_TARGET"
+            file "target/${CARGO_TARGET}/release/d-pipe"
+            if readelf -l "target/${CARGO_TARGET}/release/d-pipe" | grep -q 'INTERP'; then
+              echo "Error: expected fully static musl binary without PT_INTERP" >&2
+              exit 1
+            fi
+          else
+            cargo build --locked --release --target "$CARGO_TARGET"
+          fi
 
       - name: Package release archive
         shell: bash
         env:
           CARGO_TARGET: ${{ matrix.target }}
+          ARTIFACT_TARGET: ${{ matrix.artifact_target }}
           BIN_EXT: ${{ matrix.bin_ext }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
         run: |
           set -euo pipefail
-          staging="staging/d-pipe-${CARGO_TARGET}"
+          staging="staging/d-pipe-${ARTIFACT_TARGET}"
           mkdir -p "$staging" dist
           cp "target/${CARGO_TARGET}/release/d-pipe${BIN_EXT}" "$staging/"
           cp LICENSE LICENSE-MIT LICENSE-APACHE NOTICE "$staging/"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
-            (cd "$staging" && 7z a "../../dist/d-pipe-${CARGO_TARGET}.zip" .)
+            (cd "$staging" && 7z a "../../dist/d-pipe-${ARTIFACT_TARGET}.zip" .)
           else
-            tar -czf "dist/d-pipe-${CARGO_TARGET}.tar.gz" -C "$staging" .
+            tar -czf "dist/d-pipe-${ARTIFACT_TARGET}.tar.gz" -C "$staging" .
           fi
 
       - name: Upload build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: d-pipe-${{ matrix.target }}
-          path: dist/d-pipe-${{ matrix.target }}.${{ matrix.archive_ext }}
+          name: d-pipe-${{ matrix.artifact_target }}
+          path: dist/d-pipe-${{ matrix.artifact_target }}.${{ matrix.archive_ext }}
           retention-days: 7
           if-no-files-found: error
 

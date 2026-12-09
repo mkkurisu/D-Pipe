@@ -9,7 +9,7 @@ mod tcp;
 mod udp;
 
 use std::{
-    net::{SocketAddrV4, SocketAddrV6, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
     str::FromStr,
     time::Duration,
 };
@@ -17,7 +17,9 @@ use std::{
 use clap::{Parser, Subcommand};
 use d_pipe::EndpointTicket;
 use iroh::{
+    dns::{DnsResolver, NameserverConfig},
     endpoint::{presets, Accepting, QuicTransportConfig, VarInt},
+    tls::CaTlsConfig,
     Endpoint, EndpointAddr, SecretKey,
 };
 use n0_error::{bail_any, ensure_any, Result, StdResultExt};
@@ -39,6 +41,8 @@ const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 30_000;
 const QUIC_DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
 const STDIO_CONNECT_ATTEMPTS: u32 = 5;
+const DNS_SERVERS_ENV: &str = "SEKAILAB_DNS_SERVERS";
+const FALLBACK_DNS_IPV4: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
 /// Create a dumb pipe between two machines, using an iroh endpoint.
 ///
@@ -357,6 +361,92 @@ pub(crate) fn get_or_create_secret() -> Result<SecretKey> {
     }
 }
 
+fn default_fallback_dns_configs() -> Vec<NameserverConfig> {
+    FALLBACK_DNS_IPV4
+        .into_iter()
+        .map(|ip| NameserverConfig::udp(IpAddr::V4(ip)))
+        .collect()
+}
+
+fn parse_dns_servers(raw: &str) -> Vec<NameserverConfig> {
+    let mut servers = Vec::new();
+    for token in raw.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(sock) = SocketAddr::from_str(trimmed) {
+            servers.push(NameserverConfig::udp(sock.ip()).with_port(sock.port()));
+        } else if let Ok(ip) = IpAddr::from_str(trimmed) {
+            servers.push(NameserverConfig::udp(ip));
+        } else {
+            tracing::warn!(
+                "ignoring invalid DNS server entry in {DNS_SERVERS_ENV}: {trimmed:?}"
+            );
+        }
+    }
+    servers
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolv_conf_has_nameserver(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        matches!(parts.next(), Some("nameserver"))
+            && parts.next().is_some_and(|ip| IpAddr::from_str(ip).is_ok())
+    })
+}
+
+fn resolve_dns_override_configs(
+    env_raw: Option<&str>,
+    system_dns_usable: bool,
+) -> Option<(Vec<NameserverConfig>, Vec<NameserverConfig>)> {
+    if let Some(raw) = env_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = parse_dns_servers(raw);
+        if !parsed.is_empty() {
+            return Some((parsed, default_fallback_dns_configs()));
+        }
+        tracing::warn!(
+            "{DNS_SERVERS_ENV} contained no valid IP/SocketAddr entries; falling back to 1.1.1.1 and 8.8.8.8"
+        );
+        return Some((default_fallback_dns_configs(), Vec::new()));
+    }
+
+    if !system_dns_usable {
+        tracing::info!(
+            "/etc/resolv.conf is missing or has no valid nameservers; using fallback DNS 1.1.1.1 and 8.8.8.8"
+        );
+        return Some((default_fallback_dns_configs(), Vec::new()));
+    }
+
+    None
+}
+
+fn build_dns_resolver_override() -> Option<DnsResolver> {
+    let env_raw = std::env::var(DNS_SERVERS_ENV).ok();
+    #[cfg(target_os = "linux")]
+    let system_dns_usable = std::fs::read_to_string("/etc/resolv.conf")
+        .map(|content| resolv_conf_has_nameserver(&content))
+        .unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    let system_dns_usable = true;
+
+    let (primary, fallback) = resolve_dns_override_configs(env_raw.as_deref(), system_dns_usable)?;
+
+    let mut dns_builder = DnsResolver::builder().add_nameserver_configs(primary);
+    if !fallback.is_empty() {
+        dns_builder = dns_builder.fallback_nameserver_configs(fallback);
+    }
+    if let Ok(tls_cfg) = CaTlsConfig::embedded().client_config(iroh::tls::default_provider()) {
+        dns_builder = dns_builder.tls_client_config(tls_cfg);
+    }
+    Some(dns_builder.build())
+}
+
 /// Create a new iroh endpoint configured with CGNAT-resilient QUIC keep-alives and
 /// datagram buffers.
 pub(crate) async fn create_endpoint(
@@ -374,7 +464,11 @@ pub(crate) async fn create_endpoint(
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
         .alpns(alpns)
-        .transport_config(transport_config);
+        .transport_config(transport_config)
+        .ca_tls_config(CaTlsConfig::embedded());
+    if let Some(dns_resolver) = build_dns_resolver_override() {
+        builder = builder.dns_resolver(dns_resolver);
+    }
     if let Some(addr) = common.ipv4_addr {
         builder = builder.bind_addr(addr)?;
     }
@@ -1211,15 +1305,49 @@ async fn generate_ticket(emitter: JsonEmitter) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-    let args = Args::parse();
-    let emitter = JsonEmitter::new(args.json);
-    let res = match args.command {
+fn sanitize_panic_text(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "unknown panic".to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn format_panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let raw_payload = info
+        .payload()
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    let msg = sanitize_panic_text(raw_payload);
+    let current = std::thread::current();
+    let thread_name = current.name().unwrap_or("unknown");
+    match info.location() {
+        Some(loc) => format!(
+            "panic: {msg} (at {}:{}:{}, thread '{thread_name}')",
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ),
+        None => format!("panic: {msg} (thread '{thread_name}')"),
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let line = format_panic_message(info);
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(&mut stderr, line.as_bytes());
+        let _ = std::io::Write::write_all(&mut stderr, b"\n");
+        let _ = std::io::Write::flush(&mut stderr);
+        std::process::exit(101);
+    }));
+}
+
+async fn run(args: Args, emitter: JsonEmitter) -> Result<()> {
+    match args.command {
         Commands::GenerateTicket => generate_ticket(emitter).await,
         Commands::Listen(args) => listen_stdio(args, emitter).await,
         Commands::ListenTcp(args) => listen_tcp(args, emitter).await,
@@ -1235,15 +1363,97 @@ async fn main() -> Result<()> {
 
         #[cfg(unix)]
         Commands::ConnectUnix(args) => connect_unix(args, emitter).await,
-    };
-    match res {
-        Ok(()) => std::process::exit(0),
-        Err(e) => {
-            eprintln!("error: {e}");
+    }
+}
+
+fn main() {
+    install_panic_hook();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let args = Args::parse();
+    let emitter = JsonEmitter::new(args.json);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: failed to initialize async runtime: {err}");
             if emitter.is_enabled() {
-                emitter.emit_error(&e.to_string());
+                emitter.emit_error(&format!("failed to initialize async runtime: {err}"));
             }
-            std::process::exit(1)
+            std::process::exit(1);
         }
+    };
+    match runtime.block_on(run(args, emitter)) {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            eprintln!("error: {err}");
+            if emitter.is_enabled() {
+                emitter.emit_error(&err.to_string());
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dns_servers_handles_ips_ports_and_invalid_entries() {
+        let parsed = parse_dns_servers(" 1.1.1.1 , , 9.9.9.9:5353, bad-host , 8.8.8.8 ");
+        assert_eq!(
+            parsed,
+            vec![
+                NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+                NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))).with_port(5353),
+                NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolv_conf_has_nameserver_validates_entries() {
+        assert!(!resolv_conf_has_nameserver(""));
+        assert!(!resolv_conf_has_nameserver("# comment\n; another\nsearch local\n"));
+        assert!(!resolv_conf_has_nameserver("nameserver not-an-ip\n"));
+        assert!(resolv_conf_has_nameserver("# dns\nnameserver 10.0.0.1\n"));
+    }
+
+    #[test]
+    fn resolve_dns_override_configs_selects_expected_tier() {
+        assert!(resolve_dns_override_configs(None, true).is_none());
+        assert!(resolve_dns_override_configs(Some("   "), true).is_none());
+
+        let (primary, fallback) =
+            resolve_dns_override_configs(None, false).expect("missing resolv.conf triggers fallback");
+        assert_eq!(primary, default_fallback_dns_configs());
+        assert!(fallback.is_empty());
+
+        let (primary, fallback) = resolve_dns_override_configs(Some("9.9.9.9"), true)
+            .expect("SEKAILAB_DNS_SERVERS overrides system DNS");
+        assert_eq!(
+            primary,
+            vec![NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)))]
+        );
+        assert_eq!(fallback, default_fallback_dns_configs());
+
+        let (primary, fallback) = resolve_dns_override_configs(Some("invalid"), true)
+            .expect("invalid SEKAILAB_DNS_SERVERS falls back safely");
+        assert_eq!(primary, default_fallback_dns_configs());
+        assert!(fallback.is_empty());
+    }
+
+    #[test]
+    fn sanitize_panic_text_collapses_whitespace_and_handles_empty() {
+        assert_eq!(
+            sanitize_panic_text("first line\n   second\tline "),
+            "first line second line"
+        );
+        assert_eq!(sanitize_panic_text("  \n\t "), "unknown panic");
     }
 }
