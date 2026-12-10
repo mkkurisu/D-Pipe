@@ -418,4 +418,22 @@ mod tests {
         assert_eq!(b4, Duration::from_secs(5));
         assert_eq!(next_backoff(b4), Duration::from_secs(5));
     }
+
+    #[tokio::test]
+    async fn configure_tcp_stream_enables_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener should bind");
+        let addr = listener.local_addr().expect("listener should have addr");
+
+        let (client_res, accept_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let outbound = client_res.expect("client connect should succeed");
+        let (accepted, _) = accept_res.expect("server accept should succeed");
+
+        configure_tcp_stream(&outbound);
+        configure_tcp_stream(&accepted);
+
+        assert!(outbound.nodelay().expect("outbound nodelay should be readable"));
+        assert!(accepted.nodelay().expect("accepted nodelay should be readable"));
+    }
 }

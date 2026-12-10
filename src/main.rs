@@ -39,7 +39,8 @@ use crate::{
 pub(crate) const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 30_000;
-const QUIC_DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
+// Cap QUIC datagram buffers at 64 KiB (~54 MTU packets) to prevent multi-second Relay bufferbloat.
+const QUIC_DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
 const STDIO_CONNECT_ATTEMPTS: u32 = 5;
 const DNS_SERVERS_ENV: &str = "SEKAILAB_DNS_SERVERS";
 const FALLBACK_DNS_IPV4: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
@@ -447,6 +448,15 @@ fn build_dns_resolver_override() -> Option<DnsResolver> {
     Some(dns_builder.build())
 }
 
+fn build_quic_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MS).into()))
+        .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES))
+        .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES)
+        .build()
+}
+
 /// Create a new iroh endpoint configured with CGNAT-resilient QUIC keep-alives and
 /// datagram buffers.
 pub(crate) async fn create_endpoint(
@@ -454,12 +464,7 @@ pub(crate) async fn create_endpoint(
     common: &CommonArgs,
     alpns: Vec<Vec<u8>>,
 ) -> Result<Endpoint> {
-    let transport_config = QuicTransportConfig::builder()
-        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
-        .max_idle_timeout(Some(VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MS).into()))
-        .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES))
-        .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES)
-        .build();
+    let transport_config = build_quic_transport_config();
 
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
@@ -1455,5 +1460,13 @@ mod tests {
             "first line second line"
         );
         assert_eq!(sanitize_panic_text("  \n\t "), "unknown panic");
+    }
+
+    #[test]
+    fn quic_transport_config_tuning_values_are_bounded() {
+        assert_eq!(QUIC_KEEP_ALIVE_INTERVAL, Duration::from_secs(5));
+        assert_eq!(QUIC_MAX_IDLE_TIMEOUT_MS, 30_000);
+        assert_eq!(QUIC_DATAGRAM_BUFFER_BYTES, 64 * 1024);
+        let _config = build_quic_transport_config();
     }
 }

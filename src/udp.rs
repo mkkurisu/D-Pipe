@@ -34,7 +34,8 @@ use crate::{
 pub const DEFAULT_UDP_IDLE_TIMEOUT_SECS: u64 = 60;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const UDP_RECV_BUF_SIZE: usize = 65_535;
-const EXTRA_SESSION_QUEUE_CAP: usize = 256;
+// Bound secondary UDP session queues to avoid multi-second combat lag on congested links.
+const EXTRA_SESSION_QUEUE_CAP: usize = 64;
 
 /// Resolves a host/port string to a single [`SocketAddr`], preferring IPv4 for hostnames like `localhost`.
 pub fn resolve_udp_addr(addr: &str) -> Result<SocketAddr> {
@@ -80,26 +81,63 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatagramSizeCheck {
+    Allowed,
+    Unsupported,
+    Oversized { len: usize, max: usize },
+}
+
+fn check_datagram_size(
+    payload_len: usize,
+    max_datagram_size: Option<usize>,
+) -> DatagramSizeCheck {
+    match max_datagram_size {
+        None => DatagramSizeCheck::Unsupported,
+        Some(max) if payload_len > max => DatagramSizeCheck::Oversized {
+            len: payload_len,
+            max,
+        },
+        Some(_) => DatagramSizeCheck::Allowed,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Sent,
+    DroppedFull,
+    Closed(Bytes),
+}
+
+fn enqueue_datagram(tx: &mpsc::Sender<Bytes>, payload: Bytes) -> EnqueueOutcome {
+    match tx.try_send(payload) {
+        Ok(()) => EnqueueOutcome::Sent,
+        Err(mpsc::error::TrySendError::Full(_)) => EnqueueOutcome::DroppedFull,
+        Err(mpsc::error::TrySendError::Closed(returned)) => EnqueueOutcome::Closed(returned),
+    }
+}
+
 /// Sends a UDP payload as an unreliable QUIC datagram after checking `conn.max_datagram_size()`.
 ///
 /// Oversized packets are dropped safely without panicking. Returns `false` only if the underlying
 /// QUIC connection has closed.
 pub fn try_send_datagram(conn: &Connection, payload: &[u8]) -> bool {
-    let Some(max_size) = conn.max_datagram_size() else {
-        tracing::warn!(
-            "peer {} does not support QUIC datagrams; dropping {} byte packet",
-            conn.remote_id(),
-            payload.len()
-        );
-        return conn.close_reason().is_none();
-    };
-    if payload.len() > max_size {
-        tracing::debug!(
-            "dropping oversized UDP packet ({} bytes > max_datagram_size {} bytes)",
-            payload.len(),
-            max_size
-        );
-        return true;
+    match check_datagram_size(payload.len(), conn.max_datagram_size()) {
+        DatagramSizeCheck::Unsupported => {
+            tracing::warn!(
+                "peer {} does not support QUIC datagrams; dropping {} byte packet",
+                conn.remote_id(),
+                payload.len()
+            );
+            return conn.close_reason().is_none();
+        }
+        DatagramSizeCheck::Oversized { len, max } => {
+            tracing::debug!(
+                "dropping oversized UDP packet ({len} bytes > max_datagram_size {max} bytes)"
+            );
+            return true;
+        }
+        DatagramSizeCheck::Allowed => {}
     }
     match conn.send_datagram(Bytes::copy_from_slice(payload)) {
         Ok(()) => true,
@@ -523,22 +561,22 @@ pub async fn run_udp_connector(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(tx) = map.get(&src) {
-                match tx.try_send(payload.clone()) {
-                    Ok(()) => None,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                match enqueue_datagram(tx, payload) {
+                    EnqueueOutcome::Sent => None,
+                    EnqueueOutcome::DroppedFull => {
                         tracing::debug!("dropping extra UDP packet for {src}: queue full");
                         None
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                    EnqueueOutcome::Closed(payload) => {
                         let (tx, rx) = mpsc::channel(EXTRA_SESSION_QUEUE_CAP);
-                        let _ = tx.try_send(payload);
+                        let _ = enqueue_datagram(&tx, payload);
                         map.insert(src, tx);
                         Some(rx)
                     }
                 }
             } else {
                 let (tx, rx) = mpsc::channel(EXTRA_SESSION_QUEUE_CAP);
-                let _ = tx.try_send(payload);
+                let _ = enqueue_datagram(&tx, payload);
                 map.insert(src, tx);
                 Some(rx)
             }
@@ -593,6 +631,48 @@ mod tests {
         assert_eq!(
             ephemeral_bind_addr_for(v6),
             "[::]:0".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn check_datagram_size_handles_boundary_oversized_and_unsupported() {
+        assert_eq!(check_datagram_size(0, Some(1200)), DatagramSizeCheck::Allowed);
+        assert_eq!(
+            check_datagram_size(1200, Some(1200)),
+            DatagramSizeCheck::Allowed
+        );
+        assert_eq!(
+            check_datagram_size(1201, Some(1200)),
+            DatagramSizeCheck::Oversized {
+                len: 1201,
+                max: 1200,
+            }
+        );
+        assert_eq!(
+            check_datagram_size(100, None),
+            DatagramSizeCheck::Unsupported
+        );
+    }
+
+    #[test]
+    fn enqueue_datagram_drops_on_full_and_returns_payload_when_closed() {
+        let (tx, rx) = mpsc::channel(2);
+        assert_eq!(
+            enqueue_datagram(&tx, Bytes::from_static(b"a")),
+            EnqueueOutcome::Sent
+        );
+        assert_eq!(
+            enqueue_datagram(&tx, Bytes::from_static(b"b")),
+            EnqueueOutcome::Sent
+        );
+        assert_eq!(
+            enqueue_datagram(&tx, Bytes::from_static(b"c")),
+            EnqueueOutcome::DroppedFull
+        );
+        drop(rx);
+        assert_eq!(
+            enqueue_datagram(&tx, Bytes::from_static(b"d")),
+            EnqueueOutcome::Closed(Bytes::from_static(b"d"))
         );
     }
 }
